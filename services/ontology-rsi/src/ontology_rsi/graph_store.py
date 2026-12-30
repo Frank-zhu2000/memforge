@@ -18,7 +18,7 @@ import re
 from collections import deque
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator, Protocol
 
@@ -59,6 +59,7 @@ class MultiHopQueryResult:
     retrieval_mode: str = "lexical_only"
     reranked: bool = False
     edge_scores: dict[str, float] | None = None
+    query_backend: str = "memory"
 
 
 _TOKEN_RE = re.compile(r"[A-Za-z0-9_]+|[\u4e00-\u9fff]{1,2}")
@@ -289,11 +290,16 @@ class InMemoryBiTemporalGraphStore:
         top_k: int = 10,
         relations: set[str] | None = None,
         extra_readable_domains: tuple[str, ...] = (),
+        falkordb_bridge: FalkorDBCloneBridge | None = None,
+        entity_classes_by_domain: dict[str, dict[str, type[DomainEntity]]] | None = None,
+        edge_class_by_domain: dict[str, type[BiTemporalEvidenceEdge]] | None = None,
     ) -> MultiHopQueryResult:
         """Bi-temporal point-in-time multi-hop graph retrieval.
 
         Every edge traversed MUST satisfy `is_visible_at(as_of=as_of, business_time=ref_biz)`
-        guaranteeing zero future time-travel leakage.
+        guaranteeing zero future time-travel leakage. When `falkordb_bridge` has
+        `sync_cypher=True`, bi-temporal filtering and optional vector ANN recall execute
+        directly inside FalkorDB Cypher (enabling stateless multi-replica reads).
         """
         ref_biz = business_time or as_of
         query_tokens = _extract_tokens(query_text)
@@ -302,21 +308,46 @@ class InMemoryBiTemporalGraphStore:
         entities_by_uuid: dict[str, DomainEntity] = {}
         visible_edges: list[BiTemporalEvidenceEdge] = []
         adj: dict[str, list[BiTemporalEvidenceEdge]] = {}
+        query_backend = "memory"
+        falkor_vec_scores: dict[str, float] = {}
 
-        for dom in search_domains:
-            for ent in self._entities.get(dom, {}).values():
-                if ent.created_at <= as_of:
+        use_falkor_query = falkordb_bridge is not None and falkordb_bridge.sync_cypher
+        if use_falkor_query and falkordb_bridge is not None:
+            query_backend = "falkordb_cypher"
+            for dom in search_domains:
+                cls_map = (entity_classes_by_domain or {}).get(dom, {})
+                edge_cls = (edge_class_by_domain or {}).get(dom, BiTemporalEvidenceEdge)
+                for ent in falkordb_bridge.query_visible_entities_cypher(
+                    domain_id=dom,
+                    as_of=as_of,
+                    entity_classes=cls_map,
+                ):
                     entities_by_uuid[ent.uuid] = ent
-            for edge in self._edges.get(dom, {}).values():
-                if not edge.is_visible_at(as_of=as_of, business_time=ref_biz):
-                    continue
-                if relations and edge.relation not in relations:
-                    continue
-                visible_edges.append(edge)
-                adj.setdefault(edge.source_uuid, []).append(edge)
-                adj.setdefault(edge.target_uuid, []).append(edge)
+                for edge in falkordb_bridge.query_visible_edges_cypher(
+                    domain_id=dom,
+                    as_of=as_of,
+                    business_time=ref_biz,
+                    relations=relations,
+                    edge_class=edge_cls,
+                ):
+                    visible_edges.append(edge)
+                    adj.setdefault(edge.source_uuid, []).append(edge)
+                    adj.setdefault(edge.target_uuid, []).append(edge)
+        else:
+            for dom in search_domains:
+                for ent in self._entities.get(dom, {}).values():
+                    if ent.created_at <= as_of:
+                        entities_by_uuid[ent.uuid] = ent
+                for edge in self._edges.get(dom, {}).values():
+                    if not edge.is_visible_at(as_of=as_of, business_time=ref_biz):
+                        continue
+                    if relations and edge.relation not in relations:
+                        continue
+                    visible_edges.append(edge)
+                    adj.setdefault(edge.source_uuid, []).append(edge)
+                    adj.setdefault(edge.target_uuid, []).append(edge)
 
-        # Optional hybrid vector embeddings (fail-soft to lexical-only if unavailable)
+        # Optional hybrid vector embeddings (FalkorDB native vector index or cached cosine, fail-soft)
         query_vec: list[float] | None = None
         entity_vecs: dict[str, list[float]] = {}
         edge_vecs: dict[str, list[float]] = {}
@@ -326,17 +357,43 @@ class InMemoryBiTemporalGraphStore:
             try:
                 query_vec = self._embedding_index.embed_query(query_text)
                 if query_vec is not None:
-                    ent_items = [
+                    if use_falkor_query and falkordb_bridge is not None:
+                        for dom in search_domains:
+                            db_hits = falkordb_bridge.query_vector_bitemporal_cypher(
+                                domain_id=dom,
+                                query_vector=query_vec,
+                                as_of=as_of,
+                                business_time=ref_biz,
+                                top_k=max(top_k * 3, 20),
+                                relations=relations,
+                            )
+                            falkor_vec_scores.update(db_hits)
+                        if falkor_vec_scores:
+                            query_backend = "falkordb_vector_cypher"
+                            retrieval_mode = "hybrid_embedding"
+
+                    # Fill any entities/edges not covered by DB vector index via cached embedder
+                    missing_ent_items = [
                         (f"ent:{uid}", f"{ent.entity_type} {ent.name} {ent.summary}")
                         for uid, ent in entities_by_uuid.items()
                     ]
-                    edge_items = [
+                    missing_edge_items = [
                         (f"edge:{e.uuid}", f"{e.relation}: {e.fact}")
                         for e in visible_edges
+                        if e.uuid not in falkor_vec_scores
                     ]
-                    all_vecs = self._embedding_index.get_or_embed_batch([*ent_items, *edge_items])
-                    entity_vecs = {uid: all_vecs[f"ent:{uid}"] for uid in entities_by_uuid if f"ent:{uid}" in all_vecs}
-                    edge_vecs = {e.uuid: all_vecs[f"edge:{e.uuid}"] for e in visible_edges if f"edge:{e.uuid}" in all_vecs}
+                    if missing_ent_items or missing_edge_items:
+                        all_vecs = self._embedding_index.get_or_embed_batch([*missing_ent_items, *missing_edge_items])
+                        entity_vecs = {
+                            uid: all_vecs[f"ent:{uid}"]
+                            for uid in entities_by_uuid
+                            if f"ent:{uid}" in all_vecs
+                        }
+                        edge_vecs = {
+                            e.uuid: all_vecs[f"edge:{e.uuid}"]
+                            for e in visible_edges
+                            if f"edge:{e.uuid}" in all_vecs
+                        }
                     retrieval_mode = "hybrid_embedding"
             except Exception:
                 # Fail-soft: preserve deterministic lexical retrieval if embedding service errors
@@ -355,7 +412,12 @@ class InMemoryBiTemporalGraphStore:
         edge_scores: dict[str, float] = {}
         for edge in visible_edges:
             lex = _lexical_overlap_score(query_tokens, f"{edge.relation} {edge.fact}")
-            sem = cosine_similarity(query_vec, edge_vecs[edge.uuid]) if (query_vec and edge.uuid in edge_vecs) else 0.0
+            if edge.uuid in falkor_vec_scores:
+                sem = falkor_vec_scores[edge.uuid]
+            elif query_vec and edge.uuid in edge_vecs:
+                sem = cosine_similarity(query_vec, edge_vecs[edge.uuid])
+            else:
+                sem = 0.0
             base_rel = (0.65 * sem + 0.35 * lex) if query_vec else lex
             # Weight boost by Cognee feedback_weight and Hindsight log2(2 + proof_count)
             evidence_factor = (0.5 + edge.feedback_weight) * math.log2(2.0 + edge.proof_count)
@@ -464,6 +526,7 @@ class InMemoryBiTemporalGraphStore:
             retrieval_mode=retrieval_mode,
             reranked=reranked,
             edge_scores={e.uuid: edge_scores.get(e.uuid, 0.0) for e in ranked_edges},
+            query_backend=query_backend,
         )
 
     @contextmanager
@@ -506,22 +569,35 @@ def _cypher_str(value: str) -> str:
     return f"'{escaped}'"
 
 
+def _utc_iso_sortable(dt: datetime | None) -> str:
+    """Fixed-width UTC ISO-8601 string so Cypher lexical <= / > matches chronological order."""
+    if dt is None:
+        return ""
+    u = dt.astimezone(timezone.utc) if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+    return u.strftime("%Y-%m-%dT%H:%M:%S.%f+00:00")
+
+
+def _decode_cell(val: Any) -> str:
+    if isinstance(val, bytes):
+        return val.decode("utf-8", errors="ignore")
+    return "" if val is None else str(val)
+
+
 class FalkorDBCloneBridge:
-    """Millisecond graph clone sandbox driver over FalkorDB `GRAPH.COPY` / `GRAPH.DELETE`.
+    """Stateless FalkorDB driver: Cypher bi-temporal pushdown, native Vector Index,
+    cold-start hydration, and millisecond `GRAPH.COPY` / `GRAPH.DELETE` clone sandboxes.
 
     Graph naming is strictly partitioned per domain:
       - Production graph: `memforge_<domain_id>`
       - Ephemeral eval clone: `eval_<domain_id>_<sanitized_run_id>`
-
-    When `sync_cypher=True` (enabled for real FalkorDB connections), entities and
-    bi-temporal edges are mirrored into FalkorDB via Cypher `GRAPH.QUERY`, and
-    candidate mutations execute inside the cloned graph before `GRAPH.DELETE` cleanup.
     """
 
     def __init__(self, redis_client: RedisCommandClient, *, sync_cypher: bool = False) -> None:
         self._client = redis_client
         self.sync_cypher = sync_cypher
         self.last_copy_ms: float | None = None
+        self._vector_indexed_graphs: set[tuple[str, int]] = set()
+        self.vector_index_ready: bool = False
 
     @staticmethod
     def prod_graph_name(domain_id: str) -> str:
@@ -546,16 +622,44 @@ class FalkorDBCloneBridge:
             )
         return graph_name
 
+    def ensure_vector_index(self, domain_id: str, dimension: int) -> bool:
+        """Creates FalkorDB native HNSW cosine vector index on `:FactVec(embedding)` (idempotent)."""
+        if not self.sync_cypher or dimension <= 0:
+            return False
+        graph_name = self.prod_graph_name(domain_id)
+        key = (graph_name, dimension)
+        if key in self._vector_indexed_graphs:
+            return True
+        try:
+            self._query(
+                graph_name,
+                f"CREATE VECTOR INDEX FOR (v:FactVec) ON (v.embedding) "
+                f"OPTIONS {{dimension: {int(dimension)}, similarityFunction: 'cosine'}}",
+            )
+            self._vector_indexed_graphs.add(key)
+            self.vector_index_ready = True
+            return True
+        except Exception as exc:
+            msg = str(exc).lower()
+            if "already indexed" in msg or "already exists" in msg:
+                self._vector_indexed_graphs.add(key)
+                self.vector_index_ready = True
+                return True
+            return False
+
     def sync_entity(self, domain_id: str, entity: DomainEntity) -> None:
         if not self.sync_cypher:
             return
         graph_name = self.prod_graph_name(domain_id)
+        payload_json = entity.model_dump_json()
         cypher = (
             f"MERGE (n:Entity {{uuid: {_cypher_str(entity.uuid)}}}) "
             f"SET n.domain_id = {_cypher_str(entity.domain_id)}, "
             f"n.entity_type = {_cypher_str(entity.entity_type)}, "
             f"n.canonical_key = {_cypher_str(entity.canonical_key)}, "
-            f"n.name = {_cypher_str(entity.name)}"
+            f"n.name = {_cypher_str(entity.name)}, "
+            f"n.created_at = {_cypher_str(_utc_iso_sortable(entity.created_at))}, "
+            f"n.payload_json = {_cypher_str(payload_json)}"
         )
         self._query(graph_name, cypher)
 
@@ -569,8 +673,7 @@ class FalkorDBCloneBridge:
         if not self.sync_cypher:
             return
         graph_name = graph_name_override or self.prod_graph_name(domain_id)
-        invalid_iso = edge.invalid_at.isoformat() if edge.invalid_at else ""
-        expired_iso = edge.expired_at.isoformat() if edge.expired_at else ""
+        payload_json = edge.model_dump_json()
         cypher = (
             f"MERGE (s:Entity {{uuid: {_cypher_str(edge.source_uuid)}}}) "
             f"MERGE (t:Entity {{uuid: {_cypher_str(edge.target_uuid)}}}) "
@@ -578,31 +681,234 @@ class FalkorDBCloneBridge:
             f"SET r.domain_id = {_cypher_str(edge.domain_id)}, "
             f"r.relation = {_cypher_str(edge.relation)}, "
             f"r.fact = {_cypher_str(edge.fact)}, "
-            f"r.valid_at = {_cypher_str(edge.valid_at.isoformat())}, "
-            f"r.invalid_at = {_cypher_str(invalid_iso)}, "
-            f"r.created_at = {_cypher_str(edge.created_at.isoformat())}, "
-            f"r.expired_at = {_cypher_str(expired_iso)}, "
+            f"r.valid_at = {_cypher_str(_utc_iso_sortable(edge.valid_at))}, "
+            f"r.invalid_at = {_cypher_str(_utc_iso_sortable(edge.invalid_at))}, "
+            f"r.created_at = {_cypher_str(_utc_iso_sortable(edge.created_at))}, "
+            f"r.expired_at = {_cypher_str(_utc_iso_sortable(edge.expired_at))}, "
             f"r.proof_count = {int(edge.proof_count)}, "
-            f"r.feedback_weight = {float(edge.feedback_weight)}"
+            f"r.feedback_weight = {float(edge.feedback_weight)}, "
+            f"r.payload_json = {_cypher_str(payload_json)}"
         )
         self._query(graph_name, cypher)
+
+    def sync_edge_vector(self, domain_id: str, edge_uuid: str, vector: list[float]) -> bool:
+        """Persists an edge's dense embedding into FalkorDB `:FactVec` with native HNSW index."""
+        if not self.sync_cypher or not vector:
+            return False
+        self.ensure_vector_index(domain_id, len(vector))
+        graph_name = self.prod_graph_name(domain_id)
+        vec_literal = "[" + ",".join(f"{float(x):.6f}" for x in vector) + "]"
+        cypher = (
+            f"MERGE (v:FactVec {{edge_uuid: {_cypher_str(edge_uuid)}}}) "
+            f"SET v.domain_id = {_cypher_str(domain_id)}, "
+            f"v.embedding = vecf32({vec_literal})"
+        )
+        try:
+            self._query(graph_name, cypher)
+            return True
+        except Exception:
+            return False
 
     def invalidate_edge_in_graph(
         self,
         graph_name: str,
         *,
         edge_uuid: str,
-        invalid_at_iso: str,
-        expired_at_iso: str,
+        invalid_at: datetime,
+        expired_at: datetime,
     ) -> None:
         if not self.sync_cypher:
             return
         cypher = (
             f"MATCH ()-[r:EVIDENCE {{uuid: {_cypher_str(edge_uuid)}}}]->() "
-            f"SET r.invalid_at = {_cypher_str(invalid_at_iso)}, "
-            f"r.expired_at = {_cypher_str(expired_at_iso)}"
+            f"SET r.invalid_at = {_cypher_str(_utc_iso_sortable(invalid_at))}, "
+            f"r.expired_at = {_cypher_str(_utc_iso_sortable(expired_at))}"
         )
         self._query(graph_name, cypher)
+
+    def query_visible_entities_cypher(
+        self,
+        *,
+        domain_id: str,
+        as_of: datetime,
+        entity_classes: dict[str, type[DomainEntity]] | None = None,
+    ) -> list[DomainEntity]:
+        if not self.sync_cypher:
+            return []
+        graph_name = self.prod_graph_name(domain_id)
+        as_of_s = _utc_iso_sortable(as_of)
+        cypher = (
+            f"MATCH (n:Entity) "
+            f"WHERE n.payload_json IS NOT NULL AND n.created_at <= {_cypher_str(as_of_s)} "
+            f"RETURN n.payload_json"
+        )
+        try:
+            res = self._query(graph_name, cypher)
+        except Exception:
+            return []
+        rows = res[1] if isinstance(res, list) and len(res) > 1 and isinstance(res[1], list) else []
+        out: list[DomainEntity] = []
+        cls_map = entity_classes or {}
+        for row in rows:
+            if not row:
+                continue
+            raw_str = _decode_cell(row[0])
+            if not raw_str:
+                continue
+            try:
+                data = json.loads(raw_str)
+                ent_cls = cls_map.get(str(data.get("entity_type", "")), DomainEntity)
+                out.append(ent_cls.model_validate(data))
+            except Exception:
+                continue
+        return out
+
+    def query_visible_edges_cypher(
+        self,
+        *,
+        domain_id: str,
+        as_of: datetime,
+        business_time: datetime,
+        relations: set[str] | None = None,
+        edge_class: type[BiTemporalEvidenceEdge] = BiTemporalEvidenceEdge,
+    ) -> list[BiTemporalEvidenceEdge]:
+        """Pushes strict bi-temporal `(as_of, business_time)` filtering into FalkorDB Cypher."""
+        if not self.sync_cypher:
+            return []
+        graph_name = self.prod_graph_name(domain_id)
+        as_of_s = _utc_iso_sortable(as_of)
+        biz_s = _utc_iso_sortable(business_time)
+        rel_clause = ""
+        if relations:
+            rel_list = ", ".join(_cypher_str(r) for r in sorted(relations))
+            rel_clause = f" AND r.relation IN [{rel_list}]"
+        cypher = (
+            f"MATCH ()-[r:EVIDENCE]->() "
+            f"WHERE r.payload_json IS NOT NULL "
+            f"AND r.created_at <= {_cypher_str(as_of_s)} "
+            f"AND (r.expired_at = '' OR r.expired_at > {_cypher_str(as_of_s)}) "
+            f"AND r.valid_at <= {_cypher_str(biz_s)} "
+            f"AND (r.invalid_at = '' OR r.invalid_at > {_cypher_str(biz_s)})"
+            f"{rel_clause} "
+            f"RETURN r.payload_json"
+        )
+        try:
+            res = self._query(graph_name, cypher)
+        except Exception:
+            return []
+        rows = res[1] if isinstance(res, list) and len(res) > 1 and isinstance(res[1], list) else []
+        out: list[BiTemporalEvidenceEdge] = []
+        for row in rows:
+            if not row:
+                continue
+            raw_str = _decode_cell(row[0])
+            if not raw_str:
+                continue
+            try:
+                edge = edge_class.model_validate_json(raw_str)
+                if edge.is_visible_at(as_of=as_of, business_time=business_time):
+                    out.append(edge)
+            except Exception:
+                continue
+        return out
+
+    def query_vector_bitemporal_cypher(
+        self,
+        *,
+        domain_id: str,
+        query_vector: list[float],
+        as_of: datetime,
+        business_time: datetime,
+        top_k: int = 20,
+        relations: set[str] | None = None,
+    ) -> dict[str, float]:
+        """Executes FalkorDB native HNSW vector ANN + bi-temporal Cypher filter in one query."""
+        if not self.sync_cypher or not query_vector:
+            return {}
+        graph_name = self.prod_graph_name(domain_id)
+        vec_literal = "[" + ",".join(f"{float(x):.6f}" for x in query_vector) + "]"
+        as_of_s = _utc_iso_sortable(as_of)
+        biz_s = _utc_iso_sortable(business_time)
+        rel_clause = ""
+        if relations:
+            rel_list = ", ".join(_cypher_str(r) for r in sorted(relations))
+            rel_clause = f" AND r.relation IN [{rel_list}]"
+        cypher = (
+            f"CALL db.idx.vector.queryNodes('FactVec', 'embedding', {int(top_k)}, vecf32({vec_literal})) "
+            f"YIELD node, score "
+            f"MATCH ()-[r:EVIDENCE {{uuid: node.edge_uuid}}]->() "
+            f"WHERE r.created_at <= {_cypher_str(as_of_s)} "
+            f"AND (r.expired_at = '' OR r.expired_at > {_cypher_str(as_of_s)}) "
+            f"AND r.valid_at <= {_cypher_str(biz_s)} "
+            f"AND (r.invalid_at = '' OR r.invalid_at > {_cypher_str(biz_s)})"
+            f"{rel_clause} "
+            f"RETURN r.uuid, score"
+        )
+        try:
+            res = self._query(graph_name, cypher)
+        except Exception:
+            return {}
+        rows = res[1] if isinstance(res, list) and len(res) > 1 and isinstance(res[1], list) else []
+        scored: dict[str, float] = {}
+        for row in rows:
+            if not row or len(row) < 2:
+                continue
+            uid = _decode_cell(row[0])
+            try:
+                raw_score = float(row[1])
+                # FalkorDB cosine queryNodes returns distance in [0, 2] (smaller=closer) or similarity in [0, 1]
+                sim = max(0.0, min(1.0, 1.0 - raw_score if raw_score <= 2.0 else raw_score))
+                if uid:
+                    scored[uid] = round(sim, 4)
+            except Exception:
+                continue
+        return scored
+
+    def hydrate_store(
+        self,
+        store: InMemoryBiTemporalGraphStore,
+        *,
+        entity_classes_by_domain: dict[str, dict[str, type[DomainEntity]]],
+        edge_class_by_domain: dict[str, type[BiTemporalEvidenceEdge]],
+    ) -> int:
+        """Cold-start stateless hydration: replays all `memforge_<domain>` graphs from FalkorDB."""
+        if not self.sync_cypher:
+            return 0
+        loaded = 0
+        graphs = self.list_graphs()
+        for dom in entity_classes_by_domain.keys():
+            gname = self.prod_graph_name(dom)
+            if gname not in graphs:
+                continue
+            cls_map = entity_classes_by_domain.get(dom, {})
+            edge_cls = edge_class_by_domain.get(dom, BiTemporalEvidenceEdge)
+
+            try:
+                ent_res = self._query(gname, "MATCH (n:Entity) WHERE n.payload_json IS NOT NULL RETURN n.payload_json")
+                for row in (ent_res[1] if isinstance(ent_res, list) and len(ent_res) > 1 else []):
+                    raw_str = _decode_cell(row[0]) if row else ""
+                    if not raw_str:
+                        continue
+                    data = json.loads(raw_str)
+                    ent_cls = cls_map.get(str(data.get("entity_type", "")), DomainEntity)
+                    store.upsert_entity(ent_cls.model_validate(data))
+                    loaded += 1
+            except Exception:
+                pass
+
+            try:
+                edge_res = self._query(gname, "MATCH ()-[r:EVIDENCE]->() WHERE r.payload_json IS NOT NULL RETURN r.payload_json")
+                for row in (edge_res[1] if isinstance(edge_res, list) and len(edge_res) > 1 else []):
+                    raw_str = _decode_cell(row[0]) if row else ""
+                    if not raw_str:
+                        continue
+                    edge = edge_cls.model_validate_json(raw_str)
+                    store._ensure_domain(dom)
+                    store._edges[dom][edge.uuid] = edge
+                    loaded += 1
+            except Exception:
+                pass
+        return loaded
 
     def list_graphs(self) -> list[str]:
         raw = self._client.execute_command("GRAPH.LIST")

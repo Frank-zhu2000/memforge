@@ -34,21 +34,22 @@ def _render_blind_eval_diff_md(manifest: FrozenRunManifest, gate_payload: dict[s
         "",
         f"- **Domain / Slot**: `{manifest.domain_id}` / `{manifest.lora_slot_id}`",
         f"- **Adapter Version**: `{manifest.training.adapter_version if manifest.training else 'unknown'}`",
-        f"- **Eval Run ID**: `{gate_payload['eval_run_id']}`",
+        f"- **Eval Run ID**: `{gate_payload['eval_run_id']}` (mode: `{gate_payload.get('eval_mode', 'deterministic')}`)",
         f"- **Verdict**: `{'PASS' if gate_payload['passed'] else 'REJECTED'}` — {gate_payload.get('summary', '')}",
         f"- **Pass Rate**: `{gate_payload['pass_rate']:.2%}` (baseline `{gate_payload['baseline_pass_rate']:.2%}`, min required `{gate_payload['min_pass_rate_required']:.2%}`)",
         f"- **Security Leak Rate**: `{gate_payload['security_leak_rate']:.2%}`",
         f"- **Diff Totals**: improved=`{gate_payload['improved_count']}`, regressed=`{gate_payload['regressed_count']}`",
         "",
         "## Per-Case Diff Table",
-        "| Case ID | Scenario | Category | Baseline | Candidate | Diff | Notes |",
-        "| :--- | :--- | :--- | :---: | :---: | :--- | :--- |",
+        "| Case ID | Scenario | Category | Baseline | Candidate | Judge Score | Diff | Notes |",
+        "| :--- | :--- | :--- | :---: | :---: | :---: | :--- | :--- |",
     ]
     for item in gate_payload.get("case_diffs", []):
         b = "PASS" if item["baseline_passed"] else "FAIL"
         c = "PASS" if item["candidate_passed"] else "FAIL"
+        js = f"{float(item['judge_score']):.2f}" if item.get("judge_score") is not None else "-"
         lines.append(
-            f"| `{item['case_id']}` | `{item['scenario']}` | `{item['category']}` | {b} | {c} | `{item['diff_status']}` | {item.get('notes', '')} |"
+            f"| `{item['case_id']}` | `{item['scenario']}` | `{item['category']}` | {b} | {c} | `{js}` | `{item['diff_status']}` | {item.get('notes', '')} |"
         )
     return "\n".join(lines) + "\n"
 
@@ -58,6 +59,10 @@ def run_blind_eval(
     run_dir: Path,
     ontology_rsi_url: str = "http://127.0.0.1:8790",
     candidate_prompt_patch: str = "",
+    eval_mode: str = "deterministic",
+    candidate_model: str | None = None,
+    baseline_model: str | None = None,
+    sample_limit: int | None = None,
     http_client: httpx.Client | None = None,
 ) -> FrozenRunManifest:
     """Stage 4: Calls `services/ontology-rsi` `POST /v1/eval/gate` and emits per-case Diff."""
@@ -68,17 +73,27 @@ def run_blind_eval(
         )
 
     is_local = "127.0.0.1" in ontology_rsi_url or "localhost" in ontology_rsi_url
-    client = http_client or httpx.Client(timeout=30.0, trust_env=not is_local)
+    timeout_s = 180.0 if eval_mode == "llm_judge" else 30.0
+    client = http_client or httpx.Client(timeout=timeout_s, trust_env=not is_local)
     close_after = http_client is None
     try:
+        req_body: dict[str, Any] = {
+            "domain_id": manifest.domain_id,
+            "candidate_asset_id": manifest.training.adapter_version,
+            "candidate_prompt_patch": candidate_prompt_patch,
+            "trigger_reason": f"inner_posttrain_blind_eval:{manifest.run_id}",
+            "eval_mode": eval_mode,
+        }
+        if candidate_model:
+            req_body["candidate_model"] = candidate_model
+        if baseline_model:
+            req_body["baseline_model"] = baseline_model
+        if sample_limit is not None:
+            req_body["sample_limit"] = sample_limit
+
         resp = client.post(
             f"{ontology_rsi_url.rstrip('/')}/v1/eval/gate",
-            json={
-                "domain_id": manifest.domain_id,
-                "candidate_asset_id": manifest.training.adapter_version,
-                "candidate_prompt_patch": candidate_prompt_patch,
-                "trigger_reason": f"inner_posttrain_blind_eval:{manifest.run_id}",
-            },
+            json=req_body,
         )
         resp.raise_for_status()
         gate_data: dict[str, Any] = resp.json()

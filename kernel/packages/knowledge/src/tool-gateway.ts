@@ -76,6 +76,7 @@ export class KnowledgeToolGateway {
       readonly ontologyRsiUrl?: string;
       readonly codeGraphEngine?: LocalCodeGraphEngine;
       readonly wikiEngine?: LocalWikiEngine;
+      readonly defaultBusinessAdapter?: BusinessAdapterHandler;
       readonly fetcher?: typeof fetch;
     },
   ) {
@@ -200,7 +201,7 @@ export class KnowledgeToolGateway {
       }
 
       case "business-adapter": {
-        const adapter = this.businessAdapters.get(tool.tool_id);
+        const adapter = this.businessAdapters.get(tool.tool_id) ?? this.deps.defaultBusinessAdapter;
         if (!adapter) {
           throw new ToolGatewayError(
             "engine_unavailable",
@@ -208,12 +209,20 @@ export class KnowledgeToolGateway {
             503,
           );
         }
-        rawResult = await adapter({
-          domainId: ctx.domainId,
-          roleId: ctx.roleId,
-          toolId: tool.tool_id,
-          args: input.args,
-        });
+        try {
+          rawResult = await adapter({
+            domainId: ctx.domainId,
+            roleId: ctx.roleId,
+            toolId: tool.tool_id,
+            args: input.args,
+          });
+        } catch (err) {
+          throw new ToolGatewayError(
+            "upstream_error",
+            `Business adapter '${tool.tool_id}' error: ${(err as Error).message}`,
+            502,
+          );
+        }
         break;
       }
 

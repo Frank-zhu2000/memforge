@@ -4,7 +4,12 @@ import type { DomainPackRegistry } from "@memforge/domain-pack";
 import type { AtifLedgerWriter } from "@memforge/ledger";
 import type { PiiDefenseEngine } from "@memforge/pii-defense";
 import { renderMemoryPanelHtml } from "./html.js";
-import { decidePostTrainRunApproval, listPostTrainRuns } from "./posttrain-runs.js";
+import {
+  decideGoldenCandidateApproval,
+  decidePostTrainRunApproval,
+  listGoldenCandidates,
+  listPostTrainRuns,
+} from "./posttrain-runs.js";
 
 export interface PanelRouteListing {
   readonly domainId: string;
@@ -53,6 +58,7 @@ export function mountMemoryPanelRoutes(app: Hono, deps: MemoryPanelDeps): void {
         ? deps.memoryStore.countsByLayer()
         : { L0: 0, L1: 0, L2: 0, L3: 0 },
       posttrain_runs: listPostTrainRuns(deps.posttrainDir),
+      golden_candidates: listGoldenCandidates(deps.posttrainDir),
     });
   });
 
@@ -93,6 +99,53 @@ export function mountMemoryPanelRoutes(app: Hono, deps: MemoryPanelDeps): void {
       const msg = (err as Error).message;
       const status = msg.includes("tampered") ? 409 : msg.includes("not found") ? 404 : 400;
       return c.json({ error: "approval_failed", message: msg }, status);
+    }
+  });
+
+  app.post("/api/panel/golden/:domainId/:candidateId/decide", async (c) => {
+    if (!deps.posttrainDir) {
+      return c.json(
+        { error: "posttrain_dir_unconfigured", message: "PostTrain artifacts directory is not configured" },
+        503,
+      );
+    }
+    const domainId = c.req.param("domainId");
+    const pack = deps.registry.get(domainId);
+    if (!pack) {
+      return c.json({ error: "unknown_domain", message: `Domain '${domainId}' not found` }, 404);
+    }
+
+    let rawBody: unknown;
+    try {
+      rawBody = await c.req.json();
+    } catch {
+      return c.json({ error: "invalid_json", message: "Body must be valid JSON" }, 400);
+    }
+    if (!rawBody || typeof rawBody !== "object") {
+      return c.json({ error: "invalid_body", message: "Body must be a JSON object" }, 400);
+    }
+    const rec = rawBody as Record<string, unknown>;
+    const approver = typeof rec.approver === "string" ? rec.approver : "";
+    const approvalRef = typeof rec.approval_ref === "string" ? rec.approval_ref : "";
+    const decision = rec.decision === "rejected" ? "rejected" : "approved";
+    const note = typeof rec.note === "string" ? rec.note : "";
+
+    try {
+      const updated = decideGoldenCandidateApproval({
+        posttrainDir: deps.posttrainDir,
+        domainId,
+        candidateId: c.req.param("candidateId"),
+        goldenDatasetPath: pack.goldenDatasetAbsPath,
+        approver,
+        approvalRef,
+        decision,
+        note,
+      });
+      return c.json(updated);
+    } catch (err) {
+      const msg = (err as Error).message;
+      const status = msg.includes("PII") ? 422 : msg.includes("not found") ? 404 : 400;
+      return c.json({ error: "golden_decision_failed", message: msg }, status);
     }
   });
 }

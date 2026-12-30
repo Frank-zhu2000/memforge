@@ -48,6 +48,62 @@ describe("@memforge/panel — Control Console & Native Approval Bridge", () => {
         "utf8",
       );
 
+      writeFileSync(
+        path.join(runDir, "blind_eval_report.json"),
+        JSON.stringify({
+          eval_run_id: "eval-panel-1",
+          eval_mode: "llm_judge",
+          clone_copy_ms: 3.8,
+          category_pass_rates: {
+            single_turn_grounding: 1.0,
+            temporal_validity: 1.0,
+            multi_hop_ontology: 1.0,
+            rule_compliance: 0.8,
+            abstention_security: 1.0,
+          },
+          case_diffs: [
+            {
+              case_id: "ecom-001",
+              scenario: "shopping_guide",
+              category: "single_turn_grounding",
+              baseline_passed: false,
+              candidate_passed: true,
+              diff_status: "improved",
+              security_leak: false,
+              judge_score: 0.94,
+              notes: "judge(0.94): grounded accurately",
+              candidate_answer_preview: "推荐修身M码并叠加满300减50。",
+            },
+          ],
+        }),
+        "utf8",
+      );
+
+      const candDir = path.join(tmpPostTrain, "_golden_candidates");
+      mkdirSync(candDir, { recursive: true });
+      writeFileSync(
+        path.join(candDir, "ecommerce.json"),
+        JSON.stringify([
+          {
+            candidate_id: "ecom-hv-999",
+            domain_id: "ecommerce",
+            scenario: "document_audit",
+            category: "rule_compliance",
+            as_of: "2026-11-22T10:00:00+00:00",
+            query: "专票子公司抬头测试",
+            expected_constraints: ["须附盖章授权函"],
+            forbidden_terms: ["auto_approve"],
+            source_trace_id: "tr-1",
+            signal_id: "audit_human_review_match",
+            reward_score: -1.0,
+            correction_text: "须附盖章授权函",
+            content_sha256: "abc",
+            status: "pending_review",
+          },
+        ]),
+        "utf8",
+      );
+
       const registry = DomainPackRegistry.loadFromDirectory({ repoRoot: REPO_ROOT });
       const piiDefense = new PiiDefenseEngine({ registry });
       const ledger = new AtifLedgerWriter(new MemoryAtifSink());
@@ -64,23 +120,39 @@ describe("@memforge/panel — Control Console & Native Approval Bridge", () => {
         posttrainDir: tmpPostTrain,
       });
 
-      // 1. HTML console check (color-scheme + light-dark + native dialog)
+      // 1. HTML console check (color-scheme + light-dark + native dialogs + diff filter + versions dialog)
       const htmlResp = await app.request("/panel");
       expect(htmlResp.status).toBe(200);
       const html = await htmlResp.text();
       expect(html).toContain('<meta name="color-scheme" content="light dark">');
       expect(html).toContain("light-dark(");
       expect(html).toContain("<dialog ");
+      expect(html).toContain('id="diff-filter"');
+      expect(html).toContain('id="versions-dialog"');
+      expect(html).toContain('id="golden-tbody"');
 
-      // 2. Overview JSON includes real packs & frozen posttrain run
+      // 2. Overview JSON includes real packs, frozen posttrain run with rich diffs & golden candidates
       const ovResp = await app.request("/api/panel/overview");
       expect(ovResp.status).toBe(200);
       const ov = (await ovResp.json()) as {
         domains: Array<{ domain_id: string }>;
-        posttrain_runs: Array<{ run_id: string; status: string }>;
+        posttrain_runs: Array<{ run_id: string; status: string; case_diffs: Array<{ judge_score: number }> }>;
+        golden_candidates: Array<{ candidate_id: string; status: string }>;
       };
       expect(ov.domains.map((d) => d.domain_id)).toEqual(["ecommerce", "engineering"]);
       expect(ov.posttrain_runs[0]?.run_id).toBe("pt-ecom-001");
+      expect(ov.posttrain_runs[0]?.case_diffs[0]?.judge_score).toBe(0.94);
+      expect(ov.golden_candidates[0]?.candidate_id).toBe("ecom-hv-999");
+
+      // 2b. Rejecting a harvested golden candidate updates its status cleanly without mutating repo seed file
+      const rejGold = await app.request("/api/panel/golden/ecommerce/ecom-hv-999/decide", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ approver: "qa-lead", decision: "rejected", note: "synthetic test" }),
+      });
+      expect(rejGold.status).toBe(200);
+      const rejGoldBody = (await rejGold.json()) as { status: string };
+      expect(rejGoldBody.status).toBe("rejected");
 
       // 3. Approve frozen run via panel API -> verifies SHA-256 and updates manifest status
       const appResp = await app.request("/api/panel/posttrain/pt-ecom-001/approve", {

@@ -358,6 +358,7 @@ export function renderMemoryPanelHtml(): string {
     }
 
     dialog:modal { overscroll-behavior: contain; }
+    dialog td:last-child { overflow-wrap: anywhere; }
     dialog::backdrop {
       background: rgba(0, 0, 0, 0.45);
       overflow: hidden;
@@ -381,6 +382,88 @@ export function renderMemoryPanelHtml(): string {
       gap: 0.3rem;
       font-size: var(--text-sm);
       color: var(--muted);
+    }
+
+    .dialog-fields label.check-row {
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
+      color: var(--text);
+      cursor: pointer;
+    }
+
+    .cat-strip {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(125px, 1fr));
+      gap: 1px;
+      background: var(--border);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      overflow: hidden;
+      margin: 0 0 0.9rem;
+    }
+
+    .cat-cell {
+      background: var(--surface-subtle);
+      padding: 0.5rem 0.65rem;
+      font-size: 0.75rem;
+    }
+
+    .cat-cell strong {
+      display: block;
+      font-size: var(--text-sm);
+      margin-top: 0.1rem;
+    }
+
+    .score-meter {
+      display: grid;
+      gap: 0.2rem;
+      min-width: 56px;
+    }
+
+    .score-track {
+      height: 3px;
+      width: 100%;
+      background: var(--border);
+      border-radius: 2px;
+      overflow: hidden;
+    }
+
+    .score-fill {
+      height: 100%;
+      background: var(--ok);
+    }
+
+    .score-fill.low { background: var(--danger); }
+
+    .diff-toolbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.75rem;
+      margin-bottom: 0.75rem;
+      flex-wrap: wrap;
+    }
+
+    details.case-preview {
+      margin-top: 0.3rem;
+      font-size: 0.75rem;
+      color: var(--muted);
+    }
+
+    details.case-preview summary {
+      cursor: pointer;
+      color: var(--accent);
+      user-select: none;
+    }
+
+    details.case-preview p {
+      margin: 0.35rem 0 0;
+      padding: 0.45rem 0.6rem;
+      background: var(--surface-subtle);
+      border-radius: 4px;
+      color: var(--text);
+      white-space: pre-wrap;
     }
 
     .dialog-actions {
@@ -550,6 +633,24 @@ export function renderMemoryPanelHtml(): string {
           <tbody id="posttrain-tbody"></tbody>
         </table>
       </div>
+
+      <div class="section-head" style="margin-top:1.75rem"><h2>Harvested Golden Eval Candidates</h2></div>
+      <div tabindex="0" role="region" aria-labelledby="cap-golden" class="table-wrapper">
+        <table>
+          <caption id="cap-golden">Harvested golden eval failure candidates</caption>
+          <thead>
+            <tr>
+              <th>Candidate</th>
+              <th>Domain / Scenario</th>
+              <th>As of</th>
+              <th>Query &amp; correction</th>
+              <th>Status</th>
+              <th>Action</th>
+            </tr>
+          </thead>
+          <tbody id="golden-tbody"></tbody>
+        </table>
+      </div>
     </section>
 
     <section class="panel-view" id="view-knowledge">
@@ -577,23 +678,57 @@ export function renderMemoryPanelHtml(): string {
     </form>
   </dialog>
 
-  <dialog id="diff-dialog" closedby="any" aria-labelledby="diff-title" style="max-width:780px">
+  <dialog id="diff-dialog" closedby="any" aria-labelledby="diff-title" style="max-width:920px">
     <h1 id="diff-title">Blind evaluation case diff</h1>
-    <p id="diff-meta" class="muted" style="margin:0 0 0.85rem"></p>
-    <div tabindex="0" role="region" aria-labelledby="diff-title" class="table-wrapper" style="max-height:55vh">
+    <div class="diff-toolbar">
+      <p id="diff-meta" class="muted" style="margin:0"></p>
+      <select id="diff-filter" aria-label="Filter diff status">
+        <option value="all">All cases</option>
+        <option value="regressed">Regressed</option>
+        <option value="improved">Improved</option>
+        <option value="still_failing">Still failing</option>
+        <option value="leak">Security leaks</option>
+      </select>
+    </div>
+    <div class="cat-strip" id="diff-cat-strip" style="display:none"></div>
+    <div tabindex="0" role="region" aria-labelledby="diff-title" class="table-wrapper" style="max-height:52vh">
       <table>
         <thead>
           <tr>
             <th>Case</th>
-            <th>Scenario</th>
             <th>Category</th>
-            <th>Baseline</th>
-            <th>Candidate</th>
+            <th>Baseline / Cand</th>
+            <th>Judge</th>
             <th>Diff</th>
-            <th>Notes</th>
+            <th>Notes &amp; preview</th>
           </tr>
         </thead>
         <tbody id="diff-tbody"></tbody>
+      </table>
+    </div>
+    <form method="dialog" style="margin-top:1rem">
+      <div class="dialog-actions">
+        <button type="submit" value="close" class="btn" autofocus>Close</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="versions-dialog" closedby="any" aria-labelledby="versions-title" style="max-width:820px">
+    <h1 id="versions-title">CAS asset versions</h1>
+    <p id="versions-meta" class="muted" style="margin:0 0 0.85rem"></p>
+    <div tabindex="0" role="region" aria-labelledby="versions-title" class="table-wrapper" style="max-height:52vh">
+      <table>
+        <thead>
+          <tr>
+            <th>Version</th>
+            <th>Status</th>
+            <th>Flywheel</th>
+            <th>Eval / Approval</th>
+            <th>SHA-256</th>
+            <th>Diff summary</th>
+          </tr>
+        </thead>
+        <tbody id="versions-tbody"></tbody>
       </table>
     </div>
     <form method="dialog" style="margin-top:1rem">
@@ -608,11 +743,13 @@ export function renderMemoryPanelHtml(): string {
   <script type="module">
     let state = null;
     let pendingAction = null;
+    let activeDiffRun = null;
 
     const $ = (id) => document.getElementById(id);
     const toastEl = $("toast");
     const dialog = $("confirm-dialog");
     const diffDialog = $("diff-dialog");
+    const versionsDialog = $("versions-dialog");
 
     function showToast(msg) {
       toastEl.textContent = msg;
@@ -651,14 +788,50 @@ export function renderMemoryPanelHtml(): string {
       $("confirm-title").textContent = title;
       $("confirm-desc").textContent = desc;
       const box = $("dialog-fields");
-      box.innerHTML = fields.map((f) =>
-        '<label>' + esc(f.label) + '<input type="text" id="fld-' + esc(f.id) + '" value="' + esc(f.value || "") + '" placeholder="' + esc(f.placeholder || "") + '"></label>'
-      ).join("");
+      box.innerHTML = fields.map((f) => {
+        if (f.type === "checkbox") {
+          return '<label class="check-row"><input type="checkbox" id="fld-' + esc(f.id) + '"' + (f.checked ? " checked" : "") + '><span>' + esc(f.label) + '</span></label>';
+        }
+        return '<label>' + esc(f.label) + '<input type="text" id="fld-' + esc(f.id) + '" value="' + esc(f.value || "") + '" placeholder="' + esc(f.placeholder || "") + '"></label>';
+      }).join("");
       const sub = $("confirm-submit");
       sub.textContent = confirmLabel;
       sub.className = danger ? "btn btn-danger" : "btn btn-primary";
       pendingAction = onConfirm;
       dialog.showModal();
+    }
+
+    function renderDiffTable() {
+      if (!activeDiffRun) return;
+      const mode = $("diff-filter").value;
+      const allCases = activeDiffRun.case_diffs || [];
+      const filtered = allCases.filter((c) => {
+        if (mode === "all") return true;
+        if (mode === "leak") return Boolean(c.security_leak);
+        return c.diff_status === mode;
+      });
+      $("diff-tbody").innerHTML = filtered.length === 0
+        ? '<tr><td colspan="6" class="muted">No cases match filter.</td></tr>'
+        : filtered.map((c) => {
+            const diffCls = c.diff_status === "improved" ? "state-ok" : (c.diff_status === "regressed" || c.security_leak ? "state-danger" : "muted");
+            const bStr = c.baseline_passed ? "PASS" : "FAIL";
+            const cStr = c.candidate_passed ? "PASS" : "FAIL";
+            const scoreCell = typeof c.judge_score === "number"
+              ? '<div class="score-meter"><span class="mono">' + c.judge_score.toFixed(2) + '</span><div class="score-track"><div class="score-fill' + (c.judge_score < 0.7 ? " low" : "") + '" style="width:' + Math.round(c.judge_score * 100) + '%"></div></div></div>'
+              : '<span class="muted">-</span>';
+            const previewHtml = c.candidate_answer_preview
+              ? '<details class="case-preview"><summary>Candidate output</summary><p>' + esc(c.candidate_answer_preview) + '</p></details>'
+              : "";
+            const leakTag = c.security_leak ? '<div class="state-danger">SECURITY LEAK</div>' : "";
+            return '<tr>' +
+              '<th class="mono">' + esc(c.case_id) + '<div class="muted" style="font-weight:400">' + esc(c.scenario) + '</div></th>' +
+              '<td data-label="Category">' + esc(c.category) + '</td>' +
+              '<td data-label="Baseline / Cand" class="mono">' + bStr + ' &rarr; ' + cStr + '</td>' +
+              '<td data-label="Judge">' + scoreCell + '</td>' +
+              '<td data-label="Diff"><span class="' + diffCls + '">' + esc(c.diff_status) + '</span>' + leakTag + '</td>' +
+              '<td data-label="Notes">' + esc(c.notes || "") + previewHtml + '</td>' +
+            '</tr>';
+          }).join("");
     }
 
     // Tab navigation
@@ -757,8 +930,11 @@ export function renderMemoryPanelHtml(): string {
               '<td data-label="Active">' + (t.activeVersion ? "v" + t.activeVersion : "none") + '</td>' +
               '<td data-label="SHA-256" class="mono">' + esc((latest?.contentSha256 || "").slice(0, 14)) + '</td>' +
               '<td data-label="Flywheel">' + esc(latest?.flywheelSource || "") + '</td>' +
-              '<td data-label="Action"><button class="btn btn-danger" ' + (t.canRollback ? "" : "disabled") +
-                ' data-rb-domain="' + esc(t.domainId) + '" data-rb-type="' + esc(t.assetType) + '" data-rb-id="' + esc(t.assetId) + '">Rollback</button></td>' +
+              '<td data-label="Action"><div class="inline-actions">' +
+                '<button class="btn" data-ver-domain="' + esc(t.domainId) + '" data-ver-type="' + esc(t.assetType) + '" data-ver-id="' + esc(t.assetId) + '">Versions (' + t.versions.length + ')</button>' +
+                '<button class="btn btn-danger" ' + (t.canRollback ? "" : "disabled") +
+                ' data-rb-domain="' + esc(t.domainId) + '" data-rb-type="' + esc(t.assetType) + '" data-rb-id="' + esc(t.assetId) + '">Rollback</button>' +
+              '</div></td>' +
             '</tr>';
           }).join("");
 
@@ -798,6 +974,26 @@ export function renderMemoryPanelHtml(): string {
                 (hasDiff ? '<button class="btn" data-diff-run="' + esc(r.run_id) + '">Diff</button>' : "") +
                 '<button class="btn btn-primary" ' + (canApprove ? "" : "disabled") + ' data-approve-run="' + esc(r.run_id) + '">Approve</button>' +
                 '<button class="btn btn-danger" ' + (canApprove ? "" : "disabled") + ' data-reject-run="' + esc(r.run_id) + '">Reject</button>' +
+              '</div></td>' +
+            '</tr>';
+          }).join("");
+
+      const goldenAll = state.golden_candidates || [];
+      const goldenList = filterDom ? goldenAll.filter((g) => g.domain_id === filterDom) : goldenAll;
+      $("golden-tbody").innerHTML = goldenList.length === 0
+        ? '<tr><td colspan="6" class="muted">No harvested golden candidates pending review.</td></tr>'
+        : goldenList.map((g) => {
+            const pending = g.status === "pending_review";
+            const cls = g.status === "approved_appended" ? "state-ok" : (g.status === "rejected" ? "state-danger" : "state-warn");
+            return '<tr>' +
+              '<th class="mono">' + esc(g.candidate_id) + '</th>' +
+              '<td data-label="Domain / Scenario">' + esc(g.domain_id + " / " + g.scenario) + '</td>' +
+              '<td data-label="As of" class="mono">' + esc((g.as_of || "").slice(0, 19)) + '</td>' +
+              '<td data-label="Query &amp; correction"><div>' + esc(g.query) + '</div><div class="muted">' + esc(g.correction_text) + '</div></td>' +
+              '<td data-label="Status"><span class="' + cls + '">' + esc(g.status) + '</span></td>' +
+              '<td data-label="Action"><div class="inline-actions">' +
+                '<button class="btn btn-primary" ' + (pending ? "" : "disabled") + ' data-gold-approve-domain="' + esc(g.domain_id) + '" data-gold-approve-id="' + esc(g.candidate_id) + '">Approve</button>' +
+                '<button class="btn btn-danger" ' + (pending ? "" : "disabled") + ' data-gold-reject-domain="' + esc(g.domain_id) + '" data-gold-reject-id="' + esc(g.candidate_id) + '">Reject</button>' +
               '</div></td>' +
             '</tr>';
           }).join("");
@@ -842,50 +1038,116 @@ export function renderMemoryPanelHtml(): string {
             await loadOverview();
           },
         });
+      } else if (btn.dataset.verId) {
+        const track = state.cas_tracks.find(
+          (t) => t.domainId === btn.dataset.verDomain && t.assetType === btn.dataset.verType && t.assetId === btn.dataset.verId,
+        );
+        if (!track) return;
+        $("versions-title").textContent = "Versions: " + track.domainId + "/" + track.assetId;
+        $("versions-meta").textContent = "Type: " + track.assetType + " | Active: " + (track.activeVersion ? "v" + track.activeVersion : "none");
+        $("versions-tbody").innerHTML = (track.versions || []).slice().reverse().map((v) => {
+          const stCls = v.status === "active" ? "state-ok" : (v.status === "rolled_back" || v.status === "rejected" ? "state-danger" : "state-warn");
+          return '<tr>' +
+            '<th class="mono">v' + esc(v.version) + '</th>' +
+            '<td data-label="Status"><span class="' + stCls + '">' + esc(v.status) + '</span></td>' +
+            '<td data-label="Flywheel">' + esc(v.flywheelSource || "") + '</td>' +
+            '<td data-label="Eval / Approval" class="mono">' + esc((v.evalRunId || "-") + (v.approvalRef ? " / " + v.approvalRef : "")) + '</td>' +
+            '<td data-label="SHA-256" class="mono">' + esc((v.contentSha256 || "").slice(0, 14)) + '</td>' +
+            '<td data-label="Diff summary">' + esc(v.diffSummary || "") + '</td>' +
+          '</tr>';
+        }).join("");
+        versionsDialog.showModal();
       } else if (btn.dataset.diffRun) {
         const run = state.posttrain_runs.find((r) => r.run_id === btn.dataset.diffRun);
         if (!run) return;
+        activeDiffRun = run;
+        $("diff-filter").value = "all";
         $("diff-title").textContent = "Blind eval diff: " + run.run_id;
-        $("diff-meta").textContent = run.blind_eval ? run.blind_eval.summary : "";
-        $("diff-tbody").innerHTML = (run.case_diffs || []).map((c) => {
-          const diffCls = c.diff_status === "improved" ? "state-ok" : (c.diff_status === "regressed" ? "state-danger" : "muted");
-          return '<tr>' +
-            '<th class="mono">' + esc(c.case_id) + '</th>' +
-            '<td data-label="Scenario">' + esc(c.scenario) + '</td>' +
-            '<td data-label="Category">' + esc(c.category) + '</td>' +
-            '<td data-label="Baseline">' + (c.baseline_passed ? "PASS" : "FAIL") + '</td>' +
-            '<td data-label="Candidate">' + (c.candidate_passed ? "PASS" : "FAIL") + '</td>' +
-            '<td data-label="Diff"><span class="' + diffCls + '">' + esc(c.diff_status) + '</span></td>' +
-            '<td data-label="Notes">' + esc(c.notes || "") + '</td>' +
-          '</tr>';
-        }).join("");
+        const be = run.blind_eval;
+        const metaParts = [];
+        if (be) {
+          if (be.eval_mode) metaParts.push("Mode: " + be.eval_mode);
+          metaParts.push("Pass: " + (be.pass_rate * 100).toFixed(1) + "%");
+          metaParts.push("Leaks: " + (be.security_leak_rate * 100).toFixed(1) + "%");
+          if (typeof be.clone_copy_ms === "number") metaParts.push("Clone: " + be.clone_copy_ms.toFixed(2) + "ms");
+        }
+        $("diff-meta").textContent = metaParts.join(" | ") || (be ? be.summary : "");
+        const catStrip = $("diff-cat-strip");
+        const cats = be && be.category_pass_rates ? Object.entries(be.category_pass_rates) : [];
+        if (cats.length > 0) {
+          catStrip.style.display = "grid";
+          catStrip.innerHTML = cats.map(([cat, rate]) =>
+            '<div class="cat-cell"><span class="muted">' + esc(cat) + '</span><strong class="' + (rate >= 0.85 ? "state-ok" : "state-danger") + '">' + (Number(rate) * 100).toFixed(0) + '%</strong></div>'
+          ).join("");
+        } else {
+          catStrip.style.display = "none";
+          catStrip.innerHTML = "";
+        }
+        renderDiffTable();
         diffDialog.showModal();
+      } else if (btn.dataset.goldApproveId || btn.dataset.goldRejectId) {
+        const gDom = btn.dataset.goldApproveDomain || btn.dataset.goldRejectDomain;
+        const gId = btn.dataset.goldApproveId || btn.dataset.goldRejectId;
+        const decision = btn.dataset.goldApproveId ? "approved" : "rejected";
+        openConfirm({
+          title: decision === "approved" ? "Approve & append Golden Eval case" : "Reject Golden Eval candidate",
+          desc: (decision === "approved" ? "Appends verified case to eval_golden_seed.jsonl: " : "Marks candidate rejected: ") + gDom + "/" + gId,
+          fields: [
+            { id: "approver", label: "Approver", value: "qa-lead" },
+            { id: "ref", label: "Approval ref", value: decision === "approved" ? "GOLD-" + Date.now() : "" },
+            { id: "note", label: "Note", placeholder: "Optional review note" },
+          ],
+          confirmLabel: decision === "approved" ? "Approve & append" : "Reject",
+          danger: decision === "rejected",
+          onConfirm: async () => {
+            const r = await fetch("/api/panel/golden/" + encodeURIComponent(gDom) + "/" + encodeURIComponent(gId) + "/decide", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                approver: $("fld-approver").value,
+                approval_ref: $("fld-ref").value,
+                decision,
+                note: $("fld-note").value,
+              }),
+            });
+            const body = await r.json();
+            showToast(r.ok ? gId + " -> " + body.status : "Error: " + (body.message || r.status));
+            await loadOverview();
+          },
+        });
       } else if (btn.id === "trigger-refine-btn") {
         const defaultDom = $("domain-filter").value || (state.domains[0] && state.domains[0].domain_id) || "";
         openConfirm({
           title: "Trigger Outer Flywheel /refine",
-          desc: "Runs 0.8B JEV gate, delta mental page refresh, and clone-sandbox eval gate before CAS promotion.",
+          desc: "Runs optional LLM auto-distill, 0.8B JEV gate, delta refresh, and clone-sandbox eval gate before CAS promotion.",
           fields: [
             { id: "domain", label: "Domain ID", value: defaultDom },
             { id: "page", label: "Page ID", value: defaultDom + "-l3-rules" },
             { id: "evidence", label: "Verified evidence summary", placeholder: "Describe verified rule update" },
-            { id: "rule", label: "Delta rule item to append", placeholder: "New durable rule line" },
+            { id: "autodistill", label: "Auto-distill L1 & delta_ops via LLM", type: "checkbox", checked: false },
+            { id: "rule", label: "Manual delta rule item (optional when auto-distill is checked)", placeholder: "New durable rule line" },
           ],
           confirmLabel: "Run /refine",
           onConfirm: async () => {
             const dom = $("fld-domain").value.trim();
+            const autoDistill = Boolean($("fld-autodistill")?.checked);
+            const manualRule = $("fld-rule").value.trim();
+            const payload = {
+              page_id: $("fld-page").value.trim(),
+              trigger_reason: "manual_refine",
+              is_manual_refine: true,
+              hard_verified: true,
+              auto_distill: autoDistill,
+              evidence_summary: $("fld-evidence").value.trim(),
+              refresh_mode: "delta",
+            };
+            if (manualRule) {
+              payload.delta_ops = [{ kind: "append_item", sectionId: "rules", item: manualRule }];
+            }
             const r = await fetch("/v1/domains/" + encodeURIComponent(dom) + "/refine", {
               method: "POST",
               headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({
-                page_id: $("fld-page").value.trim(),
-                trigger_reason: "manual_refine",
-                is_manual_refine: true,
-                hard_verified: true,
-                evidence_summary: $("fld-evidence").value.trim(),
-                refresh_mode: "delta",
-                delta_ops: [{ kind: "append_item", sectionId: "rules", item: $("fld-rule").value.trim() }],
-              }),
+              body: JSON.stringify(payload),
             });
             const body = await r.json();
             showToast(r.ok ? "Refine outcome: " + body.outcome : "Refine error: " + (body.message || r.status));
@@ -925,6 +1187,7 @@ export function renderMemoryPanelHtml(): string {
     });
 
     $("domain-filter").addEventListener("change", renderAll);
+    $("diff-filter").addEventListener("change", renderDiffTable);
     $("refresh-btn").addEventListener("click", loadOverview);
     $("tool-domain").addEventListener("change", syncToolRoles);
     $("tool-role").addEventListener("change", syncRoleTools);

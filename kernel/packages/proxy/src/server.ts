@@ -4,7 +4,12 @@ import { createJsonLogger } from "@memforge/contracts";
 import { CasAssetStore, HierarchicalMemoryStore, LlmMemoryDistiller, SkillRegistry } from "@memforge/core";
 import { createDecisionProvider, type DecisionProvider } from "@memforge/decision";
 import { DomainIsolationGuard, DomainPackRegistry } from "@memforge/domain-pack";
-import { KnowledgeToolGateway, LocalCodeGraphEngine, LocalWikiEngine } from "@memforge/knowledge";
+import {
+  DeclarativeBusinessAdapterRouter,
+  KnowledgeToolGateway,
+  LocalCodeGraphEngine,
+  LocalWikiEngine,
+} from "@memforge/knowledge";
 import { AtifLedgerWriter } from "@memforge/ledger";
 import { PiiDefenseEngine } from "@memforge/pii-defense";
 import { createMemForgeProxyApp } from "./app.js";
@@ -60,6 +65,7 @@ async function main(): Promise<void> {
     ontologyRsiUrl,
     codeGraphEngine: new LocalCodeGraphEngine({ rootDir: repoRoot }),
     wikiEngine: new LocalWikiEngine({ docsRoot: path.join(repoRoot, "docs") }),
+    defaultBusinessAdapter: new DeclarativeBusinessAdapterRouter({ registry }).asHandler(),
   });
 
   let decisionProvider: DecisionProvider | undefined;

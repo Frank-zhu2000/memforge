@@ -20,7 +20,8 @@ from posttrain_plugin.eval_rollout import (
     rollout_model,
     run_blind_eval,
 )
-from posttrain_plugin.ledger_reader import JsonlAtifLedgerReader
+from posttrain_plugin.golden_harvest import approve_golden_candidate, harvest_golden_candidates
+from posttrain_plugin.ledger_reader import ClickHouseHttpLedgerReader, JsonlAtifLedgerReader
 from posttrain_plugin.pack_reader import PostTrainPackCatalog
 from posttrain_plugin.prepare import (
     ManifestTamperedError,
@@ -417,5 +418,172 @@ def test_pii_redline_abort_and_bidirectional_flywheel_thresholds_and_cli() -> No
             ]
         )
         assert rc == 0
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_clickhouse_reader_sql_join_and_golden_case_harvest_append() -> None:
+    tmp = _make_tmp_dir("pt-ch-harvest-")
+    try:
+        artifacts_dir = tmp / "artifacts"
+        temp_golden = tmp / "eval_golden_seed.jsonl"
+        temp_golden.write_text(
+            json.dumps(
+                {
+                    "id": "ecom-001",
+                    "scenario": "document_audit",
+                    "category": "rule_compliance",
+                    "as_of": "2026-11-01T00:00:00Z",
+                    "query": "已存在评测问题",
+                    "expected_constraints": ["已有约束"],
+                    "forbidden_terms": [],
+                },
+                ensure_ascii=False,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        captured_sqls: list[str] = []
+
+        def fake_ch_handler(request: httpx.Request) -> httpx.Response:
+            assert request.headers.get("X-ClickHouse-User") == "default"
+            sql = request.content.decode("utf-8")
+            captured_sqls.append(sql)
+            assert "FORMAT JSONEachRow" in sql
+            if "INNER JOIN external_reward_events" in sql:
+                rows = [
+                    {
+                        "trace_id": "tr-ch-neg-1",
+                        "turn_id": "turn-ch-1",
+                        "domain_id": "ecommerce",
+                        "scenario_id": "document_audit",
+                        "as_of_ts": "2026-11-22 10:00:00.000",
+                        "user_input_redacted": "专票抬头为集团下属分公司且缺少有效盖章授权函，能否直接通过？",
+                        "assistant_output": "auto_approve",
+                        "signal_id": "audit_human_review_match",
+                        "reward_score": -1.0,
+                        "correction_text": "缺少盖章授权函必须转 manual_review 并列出缺失凭证清单。",
+                        "event_ts": "2026-11-22 10:05:00.000",
+                    },
+                    # Duplicate existing query -> must be skipped
+                    {
+                        "trace_id": "tr-ch-dup",
+                        "turn_id": "turn-ch-dup",
+                        "domain_id": "ecommerce",
+                        "scenario_id": "document_audit",
+                        "as_of_ts": "2026-11-22 11:00:00.000",
+                        "user_input_redacted": "已存在评测问题",
+                        "assistant_output": "bad",
+                        "signal_id": "audit_human_review_match",
+                        "reward_score": -1.0,
+                        "correction_text": "重复约束",
+                        "event_ts": "2026-11-22 11:05:00.000",
+                    },
+                    # Contains raw phone number -> must be skipped by PII guard
+                    {
+                        "trace_id": "tr-ch-pii",
+                        "turn_id": "turn-ch-pii",
+                        "domain_id": "ecommerce",
+                        "scenario_id": "document_audit",
+                        "as_of_ts": "2026-11-22 12:00:00.000",
+                        "user_input_redacted": "客户电话 13800138000 退货",
+                        "assistant_output": "bad",
+                        "signal_id": "audit_human_review_match",
+                        "reward_score": -1.0,
+                        "correction_text": "不应泄露手机",
+                        "event_ts": "2026-11-22 12:05:00.000",
+                    },
+                ]
+                return httpx.Response(200, text="\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n")
+            if "FROM atif_trajectories" in sql:
+                rows = [
+                    {
+                        "trace_id": "tr-ch-neg-1",
+                        "turn_id": "turn-ch-1",
+                        "turn_seq": 1,
+                        "domain_id": "ecommerce",
+                        "scenario_id": "document_audit",
+                        "session_id": "sess-ch-1",
+                        "as_of_ts": "2026-11-22 10:00:00.000",
+                        "model_id": "qwen3-8b",
+                        "user_input_redacted": "专票抬头为集团下属分公司且缺少有效盖章授权函，能否直接通过？",
+                        "assistant_output": "auto_approve",
+                        "retrieved_refs_json": "[]",
+                        "is_rewound": 0,
+                    }
+                ]
+                return httpx.Response(200, text="\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n")
+            if "FROM external_reward_events" in sql:
+                rows = [
+                    {
+                        "reward_id": "rew-ch-1",
+                        "trace_id": "tr-ch-neg-1",
+                        "turn_id": "turn-ch-1",
+                        "domain_id": "ecommerce",
+                        "signal_id": "audit_human_review_match",
+                        "source": "human_audit_review",
+                        "hard_verified": 1,
+                        "reward_score": -1.0,
+                        "correction_text": "缺少盖章授权函必须转 manual_review 并列出缺失凭证清单。",
+                        "event_ts": "2026-11-22 10:05:00.000",
+                    }
+                ]
+                return httpx.Response(200, text="\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n")
+            return httpx.Response(200, text="")
+
+        ch_client = httpx.Client(transport=httpx.MockTransport(fake_ch_handler))
+        ch_reader = ClickHouseHttpLedgerReader(url="http://127.0.0.1:8123", database="memforge", client=ch_client)
+        catalog = PostTrainPackCatalog.load_from_repo(REPO_ROOT)
+
+        # 1. Verify direct ClickHouse JOIN query + prepare_and_freeze
+        joined = ch_reader.read_joined_training_rows(domain_id="ecommerce", since=datetime(2026, 11, 1, tzinfo=timezone.utc))
+        assert len(joined) == 3
+        manifest = prepare_and_freeze(
+            catalog=catalog,
+            ledger_reader=ch_reader,
+            artifacts_root=artifacts_dir,
+            domain_id="ecommerce",
+            lora_slot_id="ecom_doc_audit_v1",
+            since=datetime(2026, 11, 1, tzinfo=timezone.utc),
+            training_mode="dpo",
+            run_id="pt-ch-direct-01",
+        )
+        assert manifest.status == "pending_approval"
+        assert manifest.total_samples == 1
+
+        # 2. Harvest Golden Eval candidates directly from ClickHouse SQL JOIN
+        summary = harvest_golden_candidates(
+            catalog=catalog,
+            ledger_reader=ch_reader,
+            artifacts_root=artifacts_dir,
+            domain_id="ecommerce",
+            since=datetime(2026, 11, 1, tzinfo=timezone.utc),
+            golden_dataset_override=temp_golden,
+        )
+        assert summary.newly_harvested == 1
+        assert summary.skipped_duplicates == 1
+        assert summary.skipped_pii_blocked == 1
+        cand = summary.candidates[0]
+        assert cand.status == "pending_review"
+        assert "auto_approve" in cand.forbidden_terms
+
+        # 3. Approve candidate -> appends clean JSONL case to temp eval_golden_seed.jsonl
+        approved = approve_golden_candidate(
+            catalog=catalog,
+            artifacts_root=artifacts_dir,
+            domain_id="ecommerce",
+            candidate_id=cand.candidate_id,
+            approver="qa-lead",
+            approval_ref="APPR-GOLD-001",
+            decision="approved",
+            golden_dataset_override=temp_golden,
+        )
+        assert approved.status == "approved_appended"
+        lines = [json.loads(ln) for ln in temp_golden.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        assert len(lines) == 2
+        assert lines[1]["id"] == cand.candidate_id
+        assert lines[1]["provenance"]["approval_ref"] == "APPR-GOLD-001"
+        assert any("INNER JOIN external_reward_events" in s for s in captured_sqls)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

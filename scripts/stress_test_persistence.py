@@ -536,6 +536,149 @@ def main() -> int:
             f"full_25case_gate_p50={percentile(gate_latencies_ms, 50)}ms | "
             f"prod_edges={edges_before}->{edges_after} (0 pollution) | leaked_clones=0"
         )
+
+        # ═══════════════════════════════════════════════════════════════════════
+        # SUITE C: Direct ClickHouse SQL PostTrain Prepare + Golden Harvest &
+        #          Stateless Cold-Start Ontology-RSI Replica #2 Hydration
+        # ═══════════════════════════════════════════════════════════════════════
+        # C1. Seed 1 hard-verified negative reward with correction_text directly via Proxy & flush to ClickHouse
+        with httpx.Client(timeout=30.0, trust_env=False) as hc:
+            neg_r = hc.post(
+                f"{proxy_url}/v1/domains/ecommerce/rewards",
+                json={
+                    "trace_id": "tr-stress-0",
+                    "turn_id": "turn-stress-0",
+                    "signal_id": "audit_human_review_match",
+                    "reward_score": -1.0,
+                    "hard_verified": True,
+                    "correction_text": "压测纠偏：专票子公司抬头缺失盖章授权函必须转 manual_review 并列明缺失凭证。",
+                },
+            )
+            assert neg_r.status_code == 200
+            fl2 = hc.post(f"{proxy_url}/v1/ledger/flush")
+            assert fl2.status_code == 200
+
+        pt_artifacts = tmp_dir / "pt-ch-artifacts"
+        pt_prep = subprocess.run(
+            [
+                "uv",
+                "run",
+                "memforge-pt",
+                "--repo-root",
+                str(ROOT),
+                "--artifacts-dir",
+                str(pt_artifacts),
+                "prepare",
+                "--domain",
+                "ecommerce",
+                "--slot",
+                "ecom_doc_audit_v1",
+                "--since",
+                "2026-01-01T00:00:00Z",
+                "--mode",
+                "dpo",
+                "--clickhouse-url",
+                args.clickhouse_url,
+                "--clickhouse-database",
+                args.clickhouse_db,
+                "--run-id",
+                "pt-ch-live-01",
+            ],
+            cwd=str(ROOT / "plugins" / "posttrain-plugin"),
+            env=child_env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+        assert pt_prep.returncode == 0, f"memforge-pt prepare --clickhouse-url failed: {pt_prep.stderr[:400]}"
+        pt_prep_json = json.loads(pt_prep.stdout)
+        assert pt_prep_json["status"] == "pending_approval" and pt_prep_json["total_samples"] >= 1
+
+        pt_harv = subprocess.run(
+            [
+                "uv",
+                "run",
+                "memforge-pt",
+                "--repo-root",
+                str(ROOT),
+                "--artifacts-dir",
+                str(pt_artifacts),
+                "harvest-golden",
+                "--domain",
+                "ecommerce",
+                "--since",
+                "2026-01-01T00:00:00Z",
+                "--clickhouse-url",
+                args.clickhouse_url,
+                "--clickhouse-database",
+                args.clickhouse_db,
+            ],
+            cwd=str(ROOT / "plugins" / "posttrain-plugin"),
+            env=child_env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+        assert pt_harv.returncode == 0, f"memforge-pt harvest-golden --clickhouse-url failed: {pt_harv.stderr[:400]}"
+        pt_harv_json = json.loads(pt_harv.stdout)
+        assert pt_harv_json["newly_harvested"] >= 1
+        print(
+            f"[Suite C1 — ClickHouse Direct PostTrain Prepare & Golden Harvest] PASS | "
+            f"dpo_samples={pt_prep_json['total_samples']} | harvested_golden_candidates={pt_harv_json['newly_harvested']}"
+        )
+
+        # C2. Stateless Cold-Start Replica #2: boot fresh ontology-rsi with NO JSON snapshot and verify FalkorDB Cypher hydration + query!
+        ont2_port = find_free_port()
+        ont2_url = f"http://127.0.0.1:{ont2_port}"
+        ont2_env = {**child_env, "MEMFORGE_ONTOLOGY_PORT": str(ont2_port), "MEMFORGE_ONTOLOGY_STATE_PATH": ""}
+        ont2_log_f = (tmp_dir / "ontology-rsi-replica2.log").open("w", encoding="utf-8")
+        ont2_proc = subprocess.Popen(
+            [
+                "uv",
+                "run",
+                "uvicorn",
+                "ontology_rsi.app:create_ontology_rsi_app",
+                "--factory",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                str(ont2_port),
+            ],
+            cwd=str(ROOT / "services" / "ontology-rsi"),
+            env=ont2_env,
+            stdout=ont2_log_f,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        try:
+            h2 = wait_for_health(f"{ont2_url}/health")
+            assert h2["query_backend"] == "falkordb_cypher", f"Expected falkordb_cypher, got {h2}"
+            assert int(h2["falkordb_hydrated_items"]) >= args.graph_edges, f"Incomplete hydration: {h2}"
+            with httpx.Client(timeout=30.0, trust_env=False) as hc:
+                q2 = hc.post(
+                    f"{ont2_url}/v1/domains/ecommerce/query",
+                    json={"query": "压测规则边 合规模板 manual_review", "as_of": "2026-11-15T00:00:00Z", "top_k": 5},
+                )
+            assert q2.status_code == 200, f"Replica #2 Cypher query failed: {q2.status_code} {q2.text[:200]}"
+            q2_json = q2.json()
+            assert q2_json["query_backend"] == "falkordb_cypher"
+            assert len(q2_json["visible_edges"]) >= 1
+            print(
+                f"[Suite C2 — Stateless FalkorDB Cold-Start Replica #2] PASS | "
+                f"hydrated_items={h2['falkordb_hydrated_items']} (zero JSON snapshot) | "
+                f"query_backend={q2_json['query_backend']} | visible_edges={len(q2_json['visible_edges'])}"
+            )
+        finally:
+            if ont2_proc.poll() is None:
+                ont2_proc.terminate()
+                try:
+                    ont2_proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    ont2_proc.kill()
+            ont2_log_f.close()
+
         print("PRODUCTION PERSISTENCE STRESS TEST PASSED 100%!")
         return 0
     finally:

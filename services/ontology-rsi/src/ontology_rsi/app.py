@@ -108,12 +108,9 @@ def create_ontology_rsi_app(
         embedder=active_embedder,
         reranker=active_reranker,
     )
-    if store is None and snapshot_path is not None and snapshot_path.is_file():
-        graph_store.load_snapshot(
-            entity_classes_by_domain={p.domain_id: p.entity_classes for p in registry.list_packs()},
-            edge_class_by_domain={p.domain_id: p.edge_class for p in registry.list_packs()},
-        )
-    feedback_processor = TraceFeedbackProcessor(graph_store)
+    entity_classes_by_domain = {p.domain_id: p.entity_classes for p in registry.list_packs()}
+    edge_class_by_domain = {p.domain_id: p.edge_class for p in registry.list_packs()}
+
     resolved_falkor = falkordb_bridge
     if resolved_falkor is None:
         falkor_host = os.environ.get("MEMFORGE_FALKORDB_HOST", "").strip()
@@ -129,6 +126,20 @@ def create_ontology_rsi_app(
                     "MEMFORGE_FALKORDB_HOST is set but optional extra 'falkordb' is not installed. "
                     "Install via: uv sync --extra falkordb"
                 ) from exc
+
+    hydrated_from_falkordb = 0
+    if resolved_falkor is not None and resolved_falkor.sync_cypher:
+        hydrated_from_falkordb = resolved_falkor.hydrate_store(
+            graph_store,
+            entity_classes_by_domain=entity_classes_by_domain,
+            edge_class_by_domain=edge_class_by_domain,
+        )
+    elif store is None and snapshot_path is not None and snapshot_path.is_file():
+        graph_store.load_snapshot(
+            entity_classes_by_domain=entity_classes_by_domain,
+            edge_class_by_domain=edge_class_by_domain,
+        )
+    feedback_processor = TraceFeedbackProcessor(graph_store)
 
     eval_gate = CloneSandboxEvalGate(
         registry=registry,
@@ -148,7 +159,10 @@ def create_ontology_rsi_app(
         return {
             "status": "ok",
             "backend": "falkordb" if resolved_falkor is not None else graph_store.backend_kind,
+            "query_backend": "falkordb_cypher" if (resolved_falkor is not None and resolved_falkor.sync_cypher) else "memory",
             "falkordb_sync_cypher": bool(resolved_falkor.sync_cypher) if resolved_falkor is not None else False,
+            "falkordb_vector_index_ready": bool(resolved_falkor.vector_index_ready) if resolved_falkor is not None else False,
+            "falkordb_hydrated_items": hydrated_from_falkordb,
             "falkordb_last_copy_ms": resolved_falkor.last_copy_ms if resolved_falkor is not None else None,
             "embedding_enabled": active_embedder is not None,
             "embedding_model": active_embedder.model if active_embedder is not None else None,
@@ -208,7 +222,8 @@ def create_ontology_rsi_app(
                 resolved_falkor.sync_entity(domain_id, saved)
             stored.append(saved.model_dump(mode="json"))
 
-        graph_store.save_snapshot()
+        if resolved_falkor is None or not resolved_falkor.sync_cypher:
+            graph_store.save_snapshot()
         return {"domain_id": domain_id, "upserted": len(stored), "entities": stored}
 
     @app.post("/v1/domains/{domain_id}/edges")
@@ -239,7 +254,21 @@ def create_ontology_rsi_app(
                 resolved_falkor.sync_edge(domain_id, saved)
             stored.append(saved.model_dump(mode="json"))
 
-        graph_store.save_snapshot()
+        # Persist edge dense vectors into FalkorDB native HNSW `:FactVec` index when both are active
+        if resolved_falkor is not None and resolved_falkor.sync_cypher and graph_store._embedding_index.enabled and stored:
+            try:
+                vec_items = [(f"edge:{s['uuid']}", f"{s['relation']}: {s['fact']}") for s in stored]
+                vecs = graph_store._embedding_index.get_or_embed_batch(vec_items)
+                for s in stored:
+                    vec = vecs.get(f"edge:{s['uuid']}")
+                    if vec:
+                        resolved_falkor.sync_edge_vector(domain_id, str(s["uuid"]), vec)
+            except Exception:
+                # Fail-soft: preserve edge ingestion even if embedding service is transiently unavailable
+                pass
+
+        if resolved_falkor is None or not resolved_falkor.sync_cypher:
+            graph_store.save_snapshot()
         return {"domain_id": domain_id, "upserted": len(stored), "edges": stored}
 
     @app.post("/v1/domains/{domain_id}/query")
@@ -266,12 +295,16 @@ def create_ontology_rsi_app(
             top_k=payload.top_k,
             relations=set(payload.relations) if payload.relations else None,
             extra_readable_domains=tuple(payload.include_cross_domain_from),
+            falkordb_bridge=resolved_falkor,
+            entity_classes_by_domain=entity_classes_by_domain,
+            edge_class_by_domain=edge_class_by_domain,
         )
 
         return {
             "domain_id": res.domain_id,
             "as_of": res.as_of.isoformat(),
             "business_time": res.business_time.isoformat(),
+            "query_backend": res.query_backend,
             "retrieval_mode": res.retrieval_mode,
             "reranked": res.reranked,
             "edge_scores": res.edge_scores or {},
@@ -301,7 +334,13 @@ def create_ontology_rsi_app(
                 event_ts=payload.event_ts,
             )
         )
-        graph_store.save_snapshot()
+        if resolved_falkor is not None and resolved_falkor.sync_cypher and result.accepted:
+            for eid in (*result.reinforced_edge_ids, *result.invalidated_edge_ids):
+                updated_edge = graph_store.get_edge(payload.domain_id, eid)
+                if updated_edge is not None:
+                    resolved_falkor.sync_edge(payload.domain_id, updated_edge)
+        else:
+            graph_store.save_snapshot()
         return asdict(result)
 
     @app.post("/v1/eval/gate")

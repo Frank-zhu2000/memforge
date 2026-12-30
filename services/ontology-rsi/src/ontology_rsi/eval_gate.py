@@ -324,8 +324,8 @@ class CloneSandboxEvalGate:
                     self._falkor.invalidate_edge_in_graph(
                         falkor_clone_graph,
                         edge_uuid=inv.edge_uuid,
-                        invalid_at_iso=inv.invalid_at.isoformat(),
-                        expired_at_iso=now_ts.isoformat(),
+                        invalid_at=inv.invalid_at,
+                        expired_at=now_ts,
                     )
 
             # Apply candidate edges inside clone ONLY (validated by domain pack's edge_class!)

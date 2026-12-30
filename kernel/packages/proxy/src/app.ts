@@ -21,6 +21,7 @@ import {
   type RefreshMode,
 } from "@memforge/core";
 import {
+  DeclarativeBusinessAdapterRouter,
   KnowledgeToolGateway,
   ToolGatewayError,
 } from "@memforge/knowledge";
@@ -167,12 +168,17 @@ export function createMemForgeProxyApp(config: MemForgeProxyConfig): Hono {
       }
     }
   }
+  const defaultBizRouter = new DeclarativeBusinessAdapterRouter({
+    registry: config.registry,
+    fetcher,
+  });
   const toolGateway =
     config.toolGateway ??
     new KnowledgeToolGateway({
       isolationGuard: guard,
       piiDefense: config.piiDefense,
       ...(config.ontologyRsiUrl ? { ontologyRsiUrl: config.ontologyRsiUrl } : {}),
+      defaultBusinessAdapter: defaultBizRouter.asHandler(),
       fetcher,
     });
   const triggerTracker = config.triggerTracker ?? new OuterFlywheelTriggerTracker();

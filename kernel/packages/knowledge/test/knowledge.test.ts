@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import { DomainIsolationError, DomainIsolationGuard, DomainPackRegistry } from "@memforge/domain-pack";
 import { PiiDefenseEngine } from "@memforge/pii-defense";
 import {
+  DeclarativeBusinessAdapterRouter,
   KnowledgeToolGateway,
   LocalCodeGraphEngine,
   LocalWikiEngine,
@@ -121,5 +122,81 @@ describe("@memforge/knowledge — /v3/tools/list & /v3/tools/call", () => {
         args: { order_id: "ORD-2" },
       }),
     ).rejects.toThrow(ToolGatewayError);
+  });
+
+  it("routes business-adapter tools via read-only HTTP GET with circuit breaker & local pack fallback", async () => {
+    const registry = DomainPackRegistry.loadFromDirectory({ repoRoot: REPO_ROOT });
+    const guard = new DomainIsolationGuard(registry);
+    const piiDefense = new PiiDefenseEngine({ registry });
+
+    // 1. Healthy remote read-only HTTP GET
+    const liveFetch: typeof fetch = vi.fn(async (url, init) => {
+      expect(init?.method).toBe("GET");
+      expect(String(url)).toContain("sku_key=SKU-DOWN-M");
+      return new Response(
+        JSON.stringify({ found: true, sku: { sku_key: "SKU-DOWN-M", list_price_cents: 69900 } }),
+        { status: 200 },
+      );
+    });
+    const router = new DeclarativeBusinessAdapterRouter({
+      registry,
+      env: { MEMFORGE_BIZ_ADAPTER_ECOMMERCE_URL: "http://127.0.0.1:9999/api/readonly" },
+      fetcher: liveFetch,
+      failureThreshold: 2,
+      cooldownMs: 30_000,
+    });
+    const gwLive = new KnowledgeToolGateway({
+      isolationGuard: guard,
+      piiDefense,
+      defaultBusinessAdapter: router.asHandler(),
+    });
+    const okRes = await gwLive.callTool({
+      domainId: "ecommerce",
+      roleId: "shopping_guide",
+      toolId: "ecom_catalog_pricing_lookup",
+      args: { sku_key: "SKU-DOWN-M" },
+    });
+    expect(okRes.result.found).toBe(true);
+    expect((okRes.result._adapter_meta as { source: string }).source).toBe("remote_http");
+
+    // 2. Upstream outage trips circuit breaker after 2 failures and falls back cleanly to pack adapters.py!
+    const failingFetch: typeof fetch = vi.fn(async () => new Response("down", { status: 503 }));
+    const cbRouter = new DeclarativeBusinessAdapterRouter({
+      registry,
+      env: { MEMFORGE_BIZ_ADAPTER_ECOMMERCE_URL: "http://127.0.0.1:9999/api/readonly" },
+      fetcher: failingFetch,
+      failureThreshold: 2,
+      cooldownMs: 30_000,
+    });
+    const gwFallback = new KnowledgeToolGateway({
+      isolationGuard: guard,
+      piiDefense,
+      defaultBusinessAdapter: cbRouter.asHandler(),
+    });
+    const fb1 = await gwFallback.callTool({
+      domainId: "ecommerce",
+      roleId: "shopping_guide",
+      toolId: "ecom_catalog_pricing_lookup",
+      args: { sku_key: "SKU-FRESH-001" },
+    });
+    const fb2 = await gwFallback.callTool({
+      domainId: "ecommerce",
+      roleId: "shopping_guide",
+      toolId: "ecom_catalog_pricing_lookup",
+      args: { sku_key: "SKU-FRESH-001" },
+    });
+    expect(fb1.result.found).toBe(true);
+    expect(fb2.result.found).toBe(true);
+    expect(cbRouter.getCircuitStatus("ecommerce", "ecom_catalog_pricing_lookup").state).toBe("open");
+
+    // 3rd call skips failing fetch completely because circuit is open!
+    const fb3 = await gwFallback.callTool({
+      domainId: "ecommerce",
+      roleId: "shopping_guide",
+      toolId: "ecom_catalog_pricing_lookup",
+      args: { sku_key: "SKU-FRESH-001" },
+    });
+    expect((fb3.result._adapter_meta as { fallback_reason: string }).fallback_reason).toBe("circuit_open");
+    expect(failingFetch).toHaveBeenCalledTimes(2);
   });
 });

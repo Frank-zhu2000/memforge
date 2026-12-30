@@ -477,3 +477,135 @@ def test_hybrid_embedding_rerank_and_llm_judge_eval_gate() -> None:
     assert all(d["judge_score"] == 0.95 for d in gbody["case_diffs"])
 
 
+def test_falkordb_cypher_pushdown_vector_index_and_stateless_hydration() -> None:
+    import json as _json
+    import re as _re
+
+    class SimulatedFalkorCypherClient:
+        """Minimal FalkorDB Cypher/Vector/GRAPH.COPY emulator validating stateless DB pushdown."""
+
+        def __init__(self) -> None:
+            self.graphs: dict[str, dict[str, Any]] = {}
+            self.vector_indexes: set[str] = set()
+            self.queries: list[str] = []
+
+        def _g(self, name: str) -> dict[str, Any]:
+            return self.graphs.setdefault(name, {"entities": {}, "edges": {}, "vecs": {}})
+
+        def execute_command(self, *args: Any) -> Any:
+            cmd = str(args[0]).upper()
+            if cmd == "GRAPH.LIST":
+                return list(self.graphs.keys())
+            if cmd == "GRAPH.COPY":
+                self.graphs[str(args[2])] = _json.loads(_json.dumps(self._g(str(args[1]))))
+                return "OK"
+            if cmd == "GRAPH.DELETE":
+                self.graphs.pop(str(args[1]), None)
+                return "OK"
+            if cmd == "GRAPH.QUERY":
+                gname = str(args[1])
+                cypher = str(args[2])
+                self.queries.append(cypher)
+                g = self._g(gname)
+
+                if cypher.startswith("CREATE VECTOR INDEX"):
+                    self.vector_indexes.add(gname)
+                    return [[], [], []]
+                if "MERGE (v:FactVec" in cypher:
+                    m_id = _re.search(r"edge_uuid:\s*'([^']+)'", cypher)
+                    m_vec = _re.search(r"vecf32\(\[([^\]]+)\]\)", cypher)
+                    if m_id and m_vec:
+                        g["vecs"][m_id.group(1)] = [float(x) for x in m_vec.group(1).split(",")]
+                    return [[], [], []]
+                if "MERGE (n:Entity" in cypher and "n.payload_json" in cypher:
+                    m_id = _re.search(r"uuid:\s*'([^']+)'", cypher)
+                    m_p = _re.search(r"n\.payload_json = '((?:\\'|[^'])*)'", cypher)
+                    if m_id and m_p:
+                        raw = m_p.group(1).replace("\\'", "'").replace("\\\\", "\\")
+                        g["entities"][m_id.group(1)] = raw
+                    return [[], [], []]
+                if "MERGE (s)-[r:EVIDENCE" in cypher and "r.payload_json" in cypher:
+                    m_id = _re.search(r"r:EVIDENCE \{uuid:\s*'([^']+)'\}", cypher)
+                    m_p = _re.search(r"r\.payload_json = '((?:\\'|[^'])*)'", cypher)
+                    if m_id and m_p:
+                        raw = m_p.group(1).replace("\\'", "'").replace("\\\\", "\\")
+                        g["edges"][m_id.group(1)] = raw
+                    return [[], [], []]
+                if cypher.startswith("CALL db.idx.vector.queryNodes"):
+                    # Return cosine distance (0.05 = 0.95 similarity) for persisted vector edges
+                    rows = [[uid, 0.05] for uid in g["vecs"].keys() if uid in g["edges"]]
+                    return [["r.uuid", "score"], rows, []]
+                if "RETURN n.payload_json" in cypher:
+                    return [["n.payload_json"], [[p] for p in g["entities"].values()], []]
+                if "RETURN r.payload_json" in cypher:
+                    return [["r.payload_json"], [[p] for p in g["edges"].values()], []]
+                return [[], [], []]
+            return "OK"
+
+    class StaticEmbedder:
+        model = "fake-vec-4d"
+
+        def embed_texts(self, texts: list[str]) -> list[list[float]]:
+            return [[0.9, 0.1, 0.0, 0.0] for _ in texts]
+
+    fake_db = SimulatedFalkorCypherClient()
+    bridge_1 = FalkorDBCloneBridge(fake_db, sync_cypher=True)
+    app_1 = create_ontology_rsi_app(repo_root=REPO_ROOT, falkordb_bridge=bridge_1, embedder=StaticEmbedder())
+    client_1 = TestClient(app_1)
+
+    t0 = datetime(2026, 11, 1, 0, 0, tzinfo=timezone.utc)
+    client_1.post(
+        "/v1/domains/ecommerce/entities",
+        json={
+            "entities": [
+                {
+                    "uuid": "sku-stateless-1",
+                    "entity_type": "ProductSKU",
+                    "canonical_key": "SKU-STATELESS-1",
+                    "name": "无状态持久车厘子",
+                    "spu_key": "SPU-1",
+                    "list_price_cents": 29900,
+                }
+            ]
+        },
+    )
+    client_1.post(
+        "/v1/domains/ecommerce/edges",
+        json={
+            "edges": [
+                {
+                    "uuid": "edge-stateless-1",
+                    "relation": "GOVERNED_BY_RULE",
+                    "source_uuid": "sku-stateless-1",
+                    "target_uuid": "rule-stateless-1",
+                    "fact": "无状态持久化车厘子冷链破损24小时退款条款",
+                    "valid_at": t0.isoformat(),
+                    "created_at": t0.isoformat(),
+                }
+            ]
+        },
+    )
+    assert "memforge_ecommerce" in fake_db.vector_indexes
+    assert "edge-stateless-1" in fake_db.graphs["memforge_ecommerce"]["vecs"]
+
+    # Simulate a brand-new cold-start stateless replica with ZERO local JSON snapshot!
+    bridge_2 = FalkorDBCloneBridge(fake_db, sync_cypher=True)
+    app_2 = create_ontology_rsi_app(repo_root=REPO_ROOT, falkordb_bridge=bridge_2, embedder=StaticEmbedder())
+    client_2 = TestClient(app_2)
+
+    h2 = client_2.get("/health").json()
+    assert h2["query_backend"] == "falkordb_cypher"
+    assert h2["falkordb_hydrated_items"] == 2
+
+    q2 = client_2.post(
+        "/v1/domains/ecommerce/query",
+        json={"query": "车厘子冷链破损", "as_of": (t0 + timedelta(days=3)).isoformat()},
+    )
+    assert q2.status_code == 200
+    q2_body = q2.json()
+    assert q2_body["query_backend"] == "falkordb_vector_cypher"
+    assert "edge-stateless-1" in q2_body["used_edge_ids"]
+    assert any("db.idx.vector.queryNodes" in q for q in fake_db.queries)
+
+
+

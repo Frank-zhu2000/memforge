@@ -15,6 +15,7 @@ from .eval_rollout import (
     rollout_model,
     run_blind_eval,
 )
+from .golden_harvest import approve_golden_candidate, harvest_golden_candidates
 from .ledger_reader import ClickHouseHttpLedgerReader, JsonlAtifLedgerReader, parse_ledger_ts
 from .pack_reader import PostTrainPackCatalog
 from .prepare import approve_run, load_manifest, prepare_and_freeze
@@ -58,6 +59,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_prep.add_argument("--source-table", choices=["auto", "atif_trajectories", "decision_gate_logs"], default="auto")
     p_prep.add_argument("--ledger-dir", type=Path, default=None)
     p_prep.add_argument("--clickhouse-url", default=os.environ.get("MEMFORGE_CLICKHOUSE_URL", ""))
+    p_prep.add_argument("--clickhouse-database", default=os.environ.get("MEMFORGE_CLICKHOUSE_DATABASE", "memforge"))
+    p_prep.add_argument("--clickhouse-user", default=os.environ.get("MEMFORGE_CLICKHOUSE_USER", "default"))
+    p_prep.add_argument("--clickhouse-password", default=os.environ.get("MEMFORGE_CLICKHOUSE_PASSWORD", ""))
     p_prep.add_argument("--run-id", default=None)
 
     # 2. approve
@@ -78,6 +82,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_ev.add_argument("--run-id", required=True)
     p_ev.add_argument("--ontology-rsi-url", default=os.environ.get("MEMFORGE_ONTOLOGY_RSI_URL", "http://127.0.0.1:8790"))
     p_ev.add_argument("--candidate-prompt-patch", default="")
+    p_ev.add_argument("--eval-mode", choices=["deterministic", "llm_judge"], default="deterministic")
+    p_ev.add_argument("--candidate-model", default=None)
+    p_ev.add_argument("--baseline-model", default=None)
+    p_ev.add_argument("--sample-limit", type=int, default=None)
 
     # 5. rollout
     p_ro = sub.add_parser("rollout", help="Stage 5: Canary/shadow/full/rollback against kernel/proxy")
@@ -109,6 +117,32 @@ def build_parser() -> argparse.ArgumentParser:
     p_st = sub.add_parser("status", help="Inspect current manifest status of a run")
     p_st.add_argument("--run-id", required=True)
 
+    # 9. harvest-golden
+    p_hg = sub.add_parser("harvest-golden", help="Harvest human-corrected hard failures into pending Golden Eval candidates")
+    p_hg.add_argument("--domain", required=True)
+    p_hg.add_argument("--since", required=True, help="UTC ISO-8601 lower bound timestamp")
+    p_hg.add_argument("--max-score", type=float, default=-0.1)
+    p_hg.add_argument("--max-candidates", type=int, default=50)
+    p_hg.add_argument("--ledger-dir", type=Path, default=None)
+    p_hg.add_argument("--clickhouse-url", default=os.environ.get("MEMFORGE_CLICKHOUSE_URL", ""))
+    p_hg.add_argument("--clickhouse-database", default=os.environ.get("MEMFORGE_CLICKHOUSE_DATABASE", "memforge"))
+    p_hg.add_argument("--clickhouse-user", default=os.environ.get("MEMFORGE_CLICKHOUSE_USER", "default"))
+    p_hg.add_argument("--clickhouse-password", default=os.environ.get("MEMFORGE_CLICKHOUSE_PASSWORD", ""))
+
+    # 10. approve-golden
+    p_ag = sub.add_parser("approve-golden", help="Approve (and append to eval_golden_seed.jsonl) or reject a Golden candidate")
+    p_ag.add_argument("--domain", required=True)
+    p_ag.add_argument("--candidate-id", required=True)
+    p_ag.add_argument("--approver", required=True)
+    p_ag.add_argument("--approval-ref", default="")
+    p_ag.add_argument("--reject", action="store_true")
+    p_ag.add_argument(
+        "--category",
+        choices=["single_turn_grounding", "temporal_validity", "multi_hop_ontology", "rule_compliance", "abstention_security"],
+        default=None,
+    )
+    p_ag.add_argument("--note", default="")
+
     return parser
 
 
@@ -123,9 +157,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.clickhouse_url:
             reader = ClickHouseHttpLedgerReader(
                 url=args.clickhouse_url,
-                database=os.environ.get("MEMFORGE_CLICKHOUSE_DATABASE", "memforge"),
-                username=os.environ.get("MEMFORGE_CLICKHOUSE_USER", "default"),
-                password=os.environ.get("MEMFORGE_CLICKHOUSE_PASSWORD", ""),
+                database=args.clickhouse_database,
+                username=args.clickhouse_user,
+                password=args.clickhouse_password,
             )
         else:
             ledger_dir = args.ledger_dir or (repo_root / "data" / "ledger")
@@ -169,6 +203,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             run_dir=artifacts_dir / args.run_id,
             ontology_rsi_url=args.ontology_rsi_url,
             candidate_prompt_patch=args.candidate_prompt_patch,
+            eval_mode=args.eval_mode,
+            candidate_model=args.candidate_model,
+            baseline_model=args.baseline_model,
+            sample_limit=args.sample_limit,
         )
         print(manifest.model_dump_json(indent=2))
         return 0 if manifest.status == "eval_passed" else 2
@@ -213,6 +251,44 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "status":
         manifest = load_manifest(artifacts_dir / args.run_id)
         print(json.dumps(manifest.model_dump(mode="json"), indent=2, ensure_ascii=False))
+        return 0
+
+    if args.command == "harvest-golden":
+        if args.clickhouse_url:
+            reader = ClickHouseHttpLedgerReader(
+                url=args.clickhouse_url,
+                database=args.clickhouse_database,
+                username=args.clickhouse_user,
+                password=args.clickhouse_password,
+            )
+        else:
+            ledger_dir = args.ledger_dir or (repo_root / "data" / "ledger")
+            reader = JsonlAtifLedgerReader(ledger_dir)
+        summary = harvest_golden_candidates(
+            catalog=catalog,
+            ledger_reader=reader,
+            artifacts_root=artifacts_dir,
+            domain_id=args.domain,
+            since=parse_ledger_ts(args.since),
+            max_score=args.max_score,
+            max_candidates=args.max_candidates,
+        )
+        print(summary.model_dump_json(indent=2))
+        return 0
+
+    if args.command == "approve-golden":
+        updated = approve_golden_candidate(
+            catalog=catalog,
+            artifacts_root=artifacts_dir,
+            domain_id=args.domain,
+            candidate_id=args.candidate_id,
+            approver=args.approver,
+            approval_ref=args.approval_ref,
+            decision="rejected" if args.reject else "approved",
+            category_override=args.category,
+            note=args.note,
+        )
+        print(updated.model_dump_json(indent=2))
         return 0
 
     return 1
