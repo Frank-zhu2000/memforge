@@ -39,12 +39,16 @@ import {
 } from "@memforge/domain-pack";
 import { formatClickHouseUtc, sha256Hex, type AtifLedgerWriter } from "@memforge/ledger";
 import type { PiiDefenseEngine } from "@memforge/pii-defense";
+import { LoraFallbackCircuitBreaker } from "./circuit-breaker.js";
 import {
   isExtractionAllowed,
   logExtractionSkipped,
   type ExtractionGateConfig,
 } from "./extraction-gate.js";
+import { buildTraceparent, ProxyMetricsRegistry } from "./metrics.js";
+import { RefineJobQueue } from "./refine-queue.js";
 import { ProxyRoutingTable, type RolloutStage } from "./routing.js";
+import { DomainRateLimiter, TenantAuthGuard } from "./security.js";
 import { parseUpstreamResponse } from "./sse-parser.js";
 
 export interface MemForgeProxyConfig {
@@ -64,6 +68,14 @@ export interface MemForgeProxyConfig {
   readonly posttrainDir?: string;
   readonly decisionProvider?: DecisionProvider;
   readonly routingTable?: ProxyRoutingTable;
+  readonly authGuard?: TenantAuthGuard;
+  readonly rateLimiter?: DomainRateLimiter;
+  readonly metrics?: ProxyMetricsRegistry;
+  readonly refineQueue?: RefineJobQueue;
+  readonly circuitBreaker?: LoraFallbackCircuitBreaker;
+  readonly vllmUrl?: string;
+  readonly vllmApiKey?: string;
+  readonly circuitBreakerMinSamples?: number;
   readonly extraction?: ExtractionGateConfig;
   readonly fetcher?: typeof fetch;
   readonly logger?: KernelLogger;
@@ -202,6 +214,146 @@ export function createMemForgeProxyApp(config: MemForgeProxyConfig): Hono {
       : undefined);
 
   const upstreamBase = config.upstreamBaseUrl.replace(/\/+$/, "");
+  const authGuard = config.authGuard ?? TenantAuthGuard.fromEnv({});
+  const rateLimiter = config.rateLimiter ?? new DomainRateLimiter(0);
+  const metrics = config.metrics ?? new ProxyMetricsRegistry();
+  const refineQueue = config.refineQueue ?? new RefineJobQueue();
+
+  const circuitBreaker =
+    config.circuitBreaker ??
+    new LoraFallbackCircuitBreaker({
+      registry: config.registry,
+      routingTable,
+      casStore,
+      ...(config.circuitBreakerMinSamples !== undefined
+        ? { minWindowSamples: config.circuitBreakerMinSamples }
+        : {}),
+      ...(config.vllmUrl ? { vllmUrl: config.vllmUrl } : {}),
+      ...(config.vllmApiKey ? { vllmApiKey: config.vllmApiKey } : {}),
+      fetcher,
+      onTrip: (ev) => {
+        metrics.recordCircuitBreakerTrip(ev.domain_id, ev.slot_id);
+        logger.warn("proxy.circuit_breaker_tripped", { ...ev });
+      },
+      enqueueRecoveryRefine: ({ domainId, slotId, reason, correctionText }) => {
+        if (!outerFlywheel) return null;
+        const pageId = `${domainId}-${slotId}-fallback-rules`;
+        const pageKey = `${domainId}::${pageId}`;
+        const baseline =
+          mentalPages.get(pageKey) ??
+          createInitialMentalPage({
+            pageId,
+            domainId,
+            layer: "L3",
+            title: pageId,
+            sections: [{ id: "rules", title: "Active Rules", items: ["Baseline rule initialized"] }],
+          });
+        mentalPages.set(pageKey, baseline);
+        const job = refineQueue.enqueue({ kind: "refine", domainId, pageId }, async () => {
+          const item =
+            correctionText.trim() || `Circuit-breaker fallback guardrail (${slotId}): ${reason}`;
+          const res = await outerFlywheel.runRefinementCycle({
+            domainId,
+            triggerReason: "circuit_breaker_fallback",
+            hardVerifiedSignal: true,
+            isManualRefine: true,
+            evidenceSummary: `Auto circuit-breaker triggered for ${slotId}: ${reason}. ${correctionText}`,
+            baselinePage: baseline,
+            assetType: "delta_page",
+            refreshMode: "delta",
+            deltaOps: [{ kind: "append_item", sectionId: "rules", item }],
+            actor: "auto-circuit-breaker",
+          });
+          if (res.outcome === "promoted") {
+            mentalPages.set(pageKey, res.updatedPage);
+          }
+          return { ...res };
+        });
+        return job.job_id;
+      },
+    });
+
+  // Global security, per-domain RPM rate-limit, W3C traceparent, and Prometheus telemetry middleware
+  app.use("/v1/*", async (c, next) => {
+    const t0 = Date.now();
+    const pathMatch = /^\/v1\/domains\/([^/]+)/.exec(c.req.path);
+    const reqDomain = pathMatch?.[1] ?? c.req.header("x-memforge-domain")?.trim();
+    const reqTeam = c.req.header("x-memforge-team-id")?.trim();
+    const reqRole = c.req.header("x-memforge-role")?.trim();
+    const traceId = c.req.header("x-memforge-trace-id")?.trim() || randomUUID();
+    const traceparent = buildTraceparent(c.req.header("traceparent"), traceId);
+
+    const auth = authGuard.authenticate({
+      authorizationHeader: c.req.header("authorization"),
+      apiKeyHeader: c.req.header("x-memforge-api-key"),
+      requestedDomainId: reqDomain,
+      requestedTeamId: reqTeam,
+      requestedRoleId: reqRole,
+    });
+    if (!auth.ok) {
+      metrics.recordAuthReject(auth.error);
+      c.header("X-MemForge-Trace-Id", traceId);
+      c.header("traceparent", traceparent);
+      return c.json({ error: auth.error, message: auth.message }, auth.status);
+    }
+
+    const rate = rateLimiter.check({
+      domainId: reqDomain || "global",
+      tenantId: auth.principal.tenantId,
+      overrideRpm: auth.principal.rpmLimit,
+    });
+    if (!rate.allowed) {
+      metrics.recordRateLimitReject(reqDomain || "global");
+      c.header("Retry-After", String(rate.retryAfterSec));
+      c.header("X-MemForge-Trace-Id", traceId);
+      c.header("traceparent", traceparent);
+      return c.json(
+        {
+          error: "rate_limit_exceeded",
+          domain_id: reqDomain || "global",
+          limit_rpm: rate.limit,
+          retry_after_sec: rate.retryAfterSec,
+        },
+        429,
+      );
+    }
+
+    await next();
+    c.header("X-MemForge-Trace-Id", traceId);
+    c.header("traceparent", traceparent);
+    const normalizedPath = c.req.path
+      .replace(/^\/v1\/domains\/[^/]+/, "/v1/domains/:domain")
+      .replace(/^\/v1\/jobs\/[^/]+$/, "/v1/jobs/:jobId");
+    metrics.recordHttpRequest(reqDomain || "global", normalizedPath, c.res.status, Date.now() - t0);
+  });
+
+  app.use("/v3/*", async (c, next) => {
+    const t0 = Date.now();
+    const reqDomain = c.req.header("x-memforge-domain")?.trim();
+    const reqTeam = c.req.header("x-memforge-team-id")?.trim();
+    const reqRole = c.req.header("x-memforge-role")?.trim();
+    const traceId = c.req.header("x-memforge-trace-id")?.trim() || randomUUID();
+    const traceparent = buildTraceparent(c.req.header("traceparent"), traceId);
+
+    const auth = authGuard.authenticate({
+      authorizationHeader: c.req.header("authorization"),
+      apiKeyHeader: c.req.header("x-memforge-api-key"),
+      requestedDomainId: reqDomain,
+      requestedTeamId: reqTeam,
+      requestedRoleId: reqRole,
+    });
+    if (!auth.ok) {
+      metrics.recordAuthReject(auth.error);
+      c.header("X-MemForge-Trace-Id", traceId);
+      c.header("traceparent", traceparent);
+      return c.json({ error: auth.error, message: auth.message }, auth.status);
+    }
+
+    await next();
+    c.header("X-MemForge-Trace-Id", traceId);
+    c.header("traceparent", traceparent);
+    metrics.recordHttpRequest(reqDomain || "global", c.req.path, c.res.status, Date.now() - t0);
+  });
 
   // Mount MemoryPanel UI (`/panel`) & Control Plane API (`/api/panel/*`)
   mountMemoryPanelRoutes(app, {
@@ -212,6 +364,9 @@ export function createMemForgeProxyApp(config: MemForgeProxyConfig): Hono {
     memoryStore,
     skillRegistry,
     listLoraRoutes: () => routingTable.listRoutes(),
+    listAsyncJobs: () => refineQueue.listJobs() as unknown as readonly Record<string, unknown>[],
+    listCircuitBreakerTrips: () =>
+      circuitBreaker.listTrips() as unknown as readonly Record<string, unknown>[],
     ...(config.posttrainDir ? { posttrainDir: config.posttrainDir } : {}),
   });
 
@@ -230,6 +385,10 @@ export function createMemForgeProxyApp(config: MemForgeProxyConfig): Hono {
       status: "ok",
       domains: config.registry.listDomainIds(),
       ledger: config.ledger.stats(),
+      auth_enabled: authGuard.enabled,
+      rate_limit_rpm: rateLimiter.defaultRpmLimit,
+      refine_queue: refineQueue.stats(),
+      circuit_breaker_trips: circuitBreaker.listTrips().length,
       decisionProvider: config.decisionProvider
         ? {
             name: config.decisionProvider.name,
@@ -239,6 +398,34 @@ export function createMemForgeProxyApp(config: MemForgeProxyConfig): Hono {
         : null,
       routes: routingTable.listRoutes().length,
     });
+  });
+
+  app.get("/metrics", (c) => {
+    const activeLoraRoutes = routingTable.listRoutes().filter((r) => r.stage !== "off").length;
+    const text = metrics.renderPrometheus({
+      ledger: config.ledger.stats(),
+      activeLoraRoutes,
+      refineQueue: refineQueue.stats(),
+    });
+    return c.text(text, 200, { "Content-Type": "text/plain; version=0.0.4; charset=utf-8" });
+  });
+
+  app.get("/v1/jobs", (c) => {
+    const domain = c.req.query("domain_id")?.trim() || undefined;
+    return c.json({ jobs: refineQueue.listJobs(domain), stats: refineQueue.stats() });
+  });
+
+  app.get("/v1/jobs/:jobId", (c) => {
+    const job = refineQueue.getJob(c.req.param("jobId"));
+    if (!job) {
+      return c.json({ error: "job_not_found", message: `Job '${c.req.param("jobId")}' not found` }, 404);
+    }
+    return c.json(job);
+  });
+
+  app.get("/v1/circuit-breaker/trips", (c) => {
+    const domain = c.req.query("domain_id")?.trim() || undefined;
+    return c.json({ trips: circuitBreaker.listTrips(domain) });
   });
 
   app.post("/v1/ledger/flush", async (c) => {
@@ -302,6 +489,7 @@ export function createMemForgeProxyApp(config: MemForgeProxyConfig): Hono {
     // 1. Front-door PII Defense (block -> 422 fail-closed; redact -> dual-track ledger + upstream)
     const screened = config.piiDefense.screenJson(bodyRecord, { domainId: ctx.domainId });
     if (screened.kind === "block") {
+      metrics.recordPiiBlock(ctx.domainId);
       logger.warn("proxy.pii_blocked", {
         domainId: ctx.domainId,
         traceId,
@@ -685,11 +873,23 @@ export function createMemForgeProxyApp(config: MemForgeProxyConfig): Hono {
       hardVerified,
     });
 
+    const loraSlotId = typeof rec.lora_slot_id === "string" && rec.lora_slot_id.trim() ? rec.lora_slot_id.trim() : undefined;
+    const campaignMutationFlagged = rec.campaign_mutation_flagged === true;
+    const cbTrips = await circuitBreaker.observeReward({
+      domainId: ctx.domainId,
+      ...(loraSlotId ? { slotId: loraSlotId } : {}),
+      rewardScore,
+      hardVerified,
+      campaignMutationFlagged,
+      correctionText: screenedCorrection.ledgerText,
+    });
+
     return c.json({
       reward_id: row.reward_id,
       domain_id: ctx.domainId,
       signal_id: row.signal_id,
       outer_flywheel_trigger: trigger,
+      circuit_breaker_trips: cbTrips,
     });
   });
 
@@ -1061,45 +1261,58 @@ export function createMemForgeProxyApp(config: MemForgeProxyConfig): Hono {
     const sessionId =
       typeof body.session_id === "string" && body.session_id ? body.session_id : "compaction";
 
-    const bundle = await config.memoryDistiller.distill({
-      domainId: ctx.domainId,
-      recentL0Turns: [...storedL0, ...extraTurns],
-      hardFeedbackNotes: feedbackNotes,
-      baselinePage: baseline,
-      allowedRelations: ctx.pack.manifest.ontology.relations,
-    });
-
-    const storedL1 = bundle.l1AtomicFacts.map((fact) =>
-      memoryStore.put({
+    const runConsolidate = async (): Promise<Record<string, unknown>> => {
+      const bundle = await config.memoryDistiller!.distill({
         domainId: ctx.domainId,
-        layer: "L1",
-        slotTag: fact.slotTag,
-        title: fact.title,
-        content: fact.content,
-        visibility: "team",
-      }),
-    );
+        recentL0Turns: [...storedL0, ...extraTurns],
+        hardFeedbackNotes: feedbackNotes,
+        baselinePage: baseline,
+        allowedRelations: ctx.pack.manifest.ontology.relations,
+      });
 
-    const compactionTrigger = triggerTracker.evaluateSignal({
-      kind: "compaction",
-      domainId: ctx.domainId,
-      sessionId,
-    });
+      const storedL1 = bundle.l1AtomicFacts.map((fact) =>
+        memoryStore.put({
+          domainId: ctx.domainId,
+          layer: "L1",
+          slotTag: fact.slotTag,
+          title: fact.title,
+          content: fact.content,
+          visibility: "team",
+        }),
+      );
 
-    return c.json({
-      domain_id: ctx.domainId,
-      distilled_l1_count: storedL1.length,
-      distilled_l1_ids: storedL1.map((x) => x.id),
-      drafted_delta_ops: bundle.deltaOps,
-      candidate_facts: bundle.candidateFacts,
-      evidence_summary: bundle.evidenceSummary,
-      compaction_trigger: compactionTrigger,
-      model: bundle.model,
-      latency_ms: bundle.latencyMs,
-    });
+      const compactionTrigger = triggerTracker.evaluateSignal({
+        kind: "compaction",
+        domainId: ctx.domainId,
+        sessionId,
+      });
+
+      return {
+        domain_id: ctx.domainId,
+        distilled_l1_count: storedL1.length,
+        distilled_l1_ids: storedL1.map((x) => x.id),
+        drafted_delta_ops: bundle.deltaOps,
+        candidate_facts: bundle.candidateFacts,
+        evidence_summary: bundle.evidenceSummary,
+        compaction_trigger: compactionTrigger,
+        model: bundle.model,
+        latency_ms: bundle.latencyMs,
+      };
+    };
+
+    const isAsync = body.async === true || c.req.query("async") === "true";
+    if (isAsync) {
+      const job = refineQueue.enqueue(
+        { kind: "consolidate", domainId: ctx.domainId, pageId },
+        runConsolidate,
+      );
+      return c.json(job, 202);
+    }
+
+    return c.json(await runConsolidate());
   });
 
-  // ── Outer Flywheel `/refine` full loop (auto-distill L0->L1/delta_ops optional -> JEV -> Ontology -> Eval -> CAS) ──
+  // ── Outer Flywheel `/refine` full loop (sync or async 202 serialized per domain+page) ──
   app.post("/v1/domains/:domainId/refine", async (c) => {
     let ctx: ResolvedDomainContext;
     try {
@@ -1124,87 +1337,101 @@ export function createMemForgeProxyApp(config: MemForgeProxyConfig): Hono {
     const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
     const pageId = typeof body.page_id === "string" && body.page_id.trim() ? body.page_id.trim() : `${ctx.domainId}-l3-rules`;
     const pageKey = `${ctx.domainId}::${pageId}`;
-    let baseline = mentalPages.get(pageKey);
-    if (!baseline) {
-      const initialSections = Array.isArray(body.initial_sections)
-        ? (body.initial_sections as MentalPageSection[])
-        : [{ id: "rules", title: "Active Rules", items: ["Baseline rule initialized"] }];
-      baseline = createInitialMentalPage({
-        pageId,
-        domainId: ctx.domainId,
-        layer: body.layer === "L2" ? "L2" : "L3",
-        title: typeof body.title === "string" && body.title ? body.title : pageId,
-        sections: initialSections,
-      });
-      mentalPages.set(pageKey, baseline);
-    }
 
-    let deltaOps = Array.isArray(body.delta_ops) ? (body.delta_ops as DeltaPatchOp[]) : undefined;
-    let evidenceSummary = typeof body.evidence_summary === "string" ? body.evidence_summary : "";
-    let autoDistilledL1Count = 0;
-
-    // Autonomous mode: if delta_ops are omitted (or auto_distill=true), synthesize L1 facts & delta_ops via LLM!
-    if ((!deltaOps || deltaOps.length === 0 || body.auto_distill === true) && config.memoryDistiller?.isUsable()) {
-      const storedL0 = memoryStore
-        .listByDomain(ctx.domainId)
-        .filter((m) => m.layer === "L0")
-        .slice(-8)
-        .map((m) => m.contentRedacted);
-      const feedbackNotes = Array.isArray(body.feedback_notes)
-        ? body.feedback_notes.filter((x): x is string => typeof x === "string")
-        : evidenceSummary
-          ? [evidenceSummary]
-          : [];
-      const bundle = await config.memoryDistiller.distill({
-        domainId: ctx.domainId,
-        recentL0Turns: storedL0,
-        hardFeedbackNotes: feedbackNotes,
-        baselinePage: baseline,
-        allowedRelations: ctx.pack.manifest.ontology.relations,
-      });
-      for (const fact of bundle.l1AtomicFacts) {
-        memoryStore.put({
+    const runRefine = async (): Promise<Record<string, unknown>> => {
+      let baseline = mentalPages.get(pageKey);
+      if (!baseline) {
+        const initialSections = Array.isArray(body.initial_sections)
+          ? (body.initial_sections as MentalPageSection[])
+          : [{ id: "rules", title: "Active Rules", items: ["Baseline rule initialized"] }];
+        baseline = createInitialMentalPage({
+          pageId,
           domainId: ctx.domainId,
-          layer: "L1",
-          slotTag: fact.slotTag,
-          title: fact.title,
-          content: fact.content,
-          visibility: "team",
+          layer: body.layer === "L2" ? "L2" : "L3",
+          title: typeof body.title === "string" && body.title ? body.title : pageId,
+          sections: initialSections,
         });
-        autoDistilledL1Count += 1;
+        mentalPages.set(pageKey, baseline);
       }
-      if (bundle.deltaOps.length > 0) {
-        deltaOps = [...bundle.deltaOps];
+
+      let deltaOps = Array.isArray(body.delta_ops) ? (body.delta_ops as DeltaPatchOp[]) : undefined;
+      let evidenceSummary = typeof body.evidence_summary === "string" ? body.evidence_summary : "";
+      let autoDistilledL1Count = 0;
+
+      // Autonomous mode: if delta_ops are omitted (or auto_distill=true), synthesize L1 facts & delta_ops via LLM!
+      if ((!deltaOps || deltaOps.length === 0 || body.auto_distill === true) && config.memoryDistiller?.isUsable()) {
+        const storedL0 = memoryStore
+          .listByDomain(ctx.domainId)
+          .filter((m) => m.layer === "L0")
+          .slice(-8)
+          .map((m) => m.contentRedacted);
+        const feedbackNotes = Array.isArray(body.feedback_notes)
+          ? body.feedback_notes.filter((x): x is string => typeof x === "string")
+          : evidenceSummary
+            ? [evidenceSummary]
+            : [];
+        const bundle = await config.memoryDistiller.distill({
+          domainId: ctx.domainId,
+          recentL0Turns: storedL0,
+          hardFeedbackNotes: feedbackNotes,
+          baselinePage: baseline,
+          allowedRelations: ctx.pack.manifest.ontology.relations,
+        });
+        for (const fact of bundle.l1AtomicFacts) {
+          memoryStore.put({
+            domainId: ctx.domainId,
+            layer: "L1",
+            slotTag: fact.slotTag,
+            title: fact.title,
+            content: fact.content,
+            visibility: "team",
+          });
+          autoDistilledL1Count += 1;
+        }
+        if (bundle.deltaOps.length > 0) {
+          deltaOps = [...bundle.deltaOps];
+        }
+        if (!evidenceSummary && bundle.evidenceSummary) {
+          evidenceSummary = bundle.evidenceSummary;
+        }
       }
-      if (!evidenceSummary && bundle.evidenceSummary) {
-        evidenceSummary = bundle.evidenceSummary;
+
+      const refreshMode: RefreshMode = body.refresh_mode === "full" ? "full" : "delta";
+      const result = await outerFlywheel.runRefinementCycle({
+        domainId: ctx.domainId,
+        triggerReason: typeof body.trigger_reason === "string" && body.trigger_reason ? body.trigger_reason : "manual_refine",
+        hardVerifiedSignal: body.hard_verified !== false,
+        isManualRefine: body.is_manual_refine === true,
+        evidenceSummary,
+        baselinePage: baseline,
+        assetType: body.asset_type === "memory_prompt" ? "memory_prompt" : "delta_page",
+        refreshMode,
+        ...(deltaOps ? { deltaOps } : {}),
+        ...(Array.isArray(body.full_sections) ? { fullSections: body.full_sections as MentalPageSection[] } : {}),
+        ...(typeof body.actor === "string" && body.actor ? { actor: body.actor } : {}),
+      });
+
+      if (result.outcome === "promoted") {
+        mentalPages.set(pageKey, result.updatedPage);
       }
+
+      return {
+        ...result,
+        auto_distilled_l1_count: autoDistilledL1Count,
+        auto_drafted_delta_ops_count: deltaOps?.length ?? 0,
+      };
+    };
+
+    const isAsync = body.async === true || c.req.query("async") === "true";
+    if (isAsync) {
+      const job = refineQueue.enqueue(
+        { kind: "refine", domainId: ctx.domainId, pageId },
+        runRefine,
+      );
+      return c.json(job, 202);
     }
 
-    const refreshMode: RefreshMode = body.refresh_mode === "full" ? "full" : "delta";
-    const result = await outerFlywheel.runRefinementCycle({
-      domainId: ctx.domainId,
-      triggerReason: typeof body.trigger_reason === "string" && body.trigger_reason ? body.trigger_reason : "manual_refine",
-      hardVerifiedSignal: body.hard_verified !== false,
-      isManualRefine: body.is_manual_refine === true,
-      evidenceSummary,
-      baselinePage: baseline,
-      assetType: body.asset_type === "memory_prompt" ? "memory_prompt" : "delta_page",
-      refreshMode,
-      ...(deltaOps ? { deltaOps } : {}),
-      ...(Array.isArray(body.full_sections) ? { fullSections: body.full_sections as MentalPageSection[] } : {}),
-      ...(typeof body.actor === "string" && body.actor ? { actor: body.actor } : {}),
-    });
-
-    if (result.outcome === "promoted") {
-      mentalPages.set(pageKey, result.updatedPage);
-    }
-
-    return c.json({
-      ...result,
-      auto_distilled_l1_count: autoDistilledL1Count,
-      auto_drafted_delta_ops_count: deltaOps?.length ?? 0,
-    });
+    return c.json(await runRefine());
   });
 
   return app;

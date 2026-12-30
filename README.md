@@ -1,23 +1,39 @@
 # MemForge — 通用 Agent 记忆与双飞轮自进化平台
 
-> **统一内核（领域无关） + 可插拔 Domain Pack（6 件套契约） + 外/内双飞轮 RSI**
+> **90% 领域无关内核 + 10% 声明式 Domain Pack（6 件套契约） + 外/内双飞轮 RSI**
 >
-> 合规二开底座：**MIT + Apache-2.0**（基于 `TencentDB-Agent-Memory` + `Cognee` + 精准移植 `Graphiti` 双时间模型与 `Hindsight` 0.8B 决策小模型/45 规则脱敏/证据计数；**严禁引入 AGPL-3.0 代码**）。
+> 合规二开底座：**MIT + Apache-2.0**（基于 `TencentDB-Agent-Memory` + `Cognee` + 精准移植 `Graphiti` 双时间边与 `Hindsight` 0.8B 决策门 / 46 规则脱敏 / 证据计数；**核心运行时零业务硬编码、零 AGPL-3.0 代码**）。
 
 ---
 
-## 核心定位
+## 核心架构与已落地能力矩阵
 
-一套底层记忆与自进化平台，通过 **声明式 Domain Pack** 同时赋能多业务与内部研发，数据按 `domain_id + team_id + 4级 ACL` 硬隔离：
+仅保持 **2 个核心运行时** + **1 个物理隔离离线插件**，所有行业实体、规则、脱敏扩展、业务工具、Reward 映射、评测集与 LoRA 槽位全部由 `domain-packs/pack-<domain>/` 声明式驱动：
 
-1. **电商业务域（`domain-packs/pack-ecommerce`）** — 聚焦三大高频核心场景：
-   - **导购（Shopping Guide）**：SPU/SKU 参数对比、买家偏好（尺码/风格/预算）、大促满减最优凑单、防虚假承诺红线；
-   - **运营（Operations）**：618/双11 活动与优惠券双时间有效窗管理、爆品与客诉归因复盘沉淀为 Skill 与 Delta 心智页；
-   - **审核单据（Document Audit）**：售后退换货审单、发票/资质证照核验、异常订单与运费险理赔审核（**日均高频、口径固定，是内飞轮 0.8B/8B 小模型蒸馏降本的首号靶点**）。
-2. **内部研发域（`domain-packs/pack-engineering`）**：
-   - `CodeGraph`（符号/调用链/影响分析）、研发 `LLM-Wiki`、跨会话代码避坑红线与故障复盘规则自动沉淀、CI/PR 硬 Reward 驱动进化。
-3. **任意垂直域扩展（`domain-packs/pack-*`）**：
-   - 运维 SRE、客服、金融风控等新场景只需按 6 件套契约提交 1 个 Pack 目录（2–3 天即可接入整套记忆与双飞轮 RSI，零改动内核代码）。
+| 子系统 | 技术栈 | 核心已落地能力 |
+| :--- | :--- | :--- |
+| **`kernel/`**（9 个 TS Workspace 包） | TypeScript / Node 22 / Hono / Zod | • OpenAI / Anthropic 透明代理 + **46 基础规则 + 领域扩展 PII 前置防线**（422 硬阻断 + 脱敏）<br>• ClickHouse 24.8 / JSONL WAL 双模 **ATIF 4 表不可变账本** + `extraction-gate` 影子开关<br>• **L0–L3 分层记忆（4 级 ACL）** + Skill 库 + CAS 乐观锁与秒级回滚 + `hs-decide` / TypeSafe `jev` 决策门<br>• **L0→L1 自主提炼与零手工 `delta_ops` 精炼** + **异步 `/refine` 队列（`202 Accepted` + 按域+页串行锁）**<br>• **内→外飞轮全自动熔断守护**（滑窗负反馈 / 大促突变 → 瞬切 `0%` → vLLM 卸载 → 自动投递 `/refine`）<br>• **多租户强鉴权（API Key + HS256 JWT 防 Header 伪造）** + 按域 RPM 限流 + **Prometheus `/metrics`** + W3C `traceparent`<br>• `/v3/tools/*` 统一工具网关（CodeGraph / Wiki / Ontology-RSI + **零硬编码只读 HTTP 业务适配器与 30s 熔断器**）<br>• 响应式 **`/panel` 运维控制台**（5 维双盲逐题 Diff 弹窗 + Judge 评分条 + CAS 版本时间线 + Golden Case 审核 + 异步任务看板） |
+| **`services/ontology-rsi/`** | Python 3.11 / FastAPI / FalkorDB OSS | • **双时序证据边**（`valid_at/invalid_at` + `created_at/expired_at` + `proof_count` + `feedback_weight` 幂等更新）<br>• **FalkorDB 原生 HNSW 向量索引 + 库内双时序 Cypher 下推 + 无状态冷启动全量恢复**（去单机快照依赖）<br>• **混合语义检索 + 原生重排**（支持百炼 `text-embedding-v3` + `qwen3-rerank` 及标准 `/embeddings`、`/rerank`）<br>• **毫秒级 `GRAPH.COPY` 克隆沙箱** + **双层双盲评测闸门**（不可绕过的 Layer-1 确定性硬门禁 + Layer-2 `LLM-as-a-Judge`） |
+| **`plugins/posttrain-plugin/`**（完全解耦） | Python 3.11 / Pydantic / `memforge-pt` | • **5 阶段审批闭环**：Prepare（直连 ClickHouse SQL JOIN / JSONL + `as_of` 防穿越 + SHA-256 冻结）→ 原生审批 → Train → Blind-Eval → Rollout/Rollback<br>• **4 种可插拔 `TrainerBackend`**：`dry_run`、`ms_swift`、`llama_factory`、`unsloth`（支持 `local_gpu` / 原生 `~/.ssh/config` `ssh_gpu` / K8s `kueue`）<br>• **vLLM 动态 LoRA 热加载/卸载**（正向“先加载再切流”，回滚“先切 0% 再卸载”）<br>• **评测集持续回灌**：`harvest-golden` 从 ClickHouse/WAL 提取高价值人工纠偏坏例，审批后增量追加 `eval_golden_seed.jsonl` |
+
+---
+
+## 首批声明式领域包（Domain Packs）
+
+1. **电商业务域（[domain-packs/pack-ecommerce](./domain-packs/pack-ecommerce)）**：覆盖 **导购（`shopping_guide`）**、**运营（`operations`）** 与 **审核单据（`document_audit`）** 三大场景，含 9 类双时序本体、6 条电商 PII 扩展规则、25 题 5 维黄金评测集、只读 HTTP 业务工具适配器（带熔断兜底）以及 `ecom_doc_audit_v1`（Qwen3-8B LoRA）/ `ecom_jev_gate_v1`（0.8B）槽位定义。
+2. **内部研发域（[domain-packs/pack-engineering](./domain-packs/pack-engineering)）**：面向代码资产、CodeGraph 调用链、架构 ADR、编码红线与故障复盘，含 15 题黄金评测集与 CI/PR 硬 Reward 映射，与电商域按 `domain_id` 严格单向隔离。
+
+---
+
+## 实弹联调与生产持久化实测基准
+
+| 验证维度 | 测试环境 / 引擎 | 实测指标 |
+| :--- | :--- | :--- |
+| **ClickHouse 4 表高并发写入** | Docker `clickhouse-server:24.8-alpine`（16 并发，双域） | 504 行写入 `3.13s`（`161.3 rows/s`），`dropped=0`、`failed_flushes=0`、`raw_pii_rows=0`，按 `(domain_id, YYYYMM)` 物理分区，容器重启后 504 行 100% 保留 |
+| **FalkorDB 原生 `GRAPH.COPY` 沙箱** | Docker `falkordb/falkordb:latest`（100 次连续克隆 160 边图） | 宿主机零 RTT **`GRAPH.COPY` `p50=3.76ms` / `p95=4.44ms` / `p99=5.43ms`**；**`GRAPH.DELETE` `p50=0.30ms`**；30 轮并发压测生产图 **0 污染**、残留克隆图 **0** |
+| **无状态冷启动 & ClickHouse 直连后训练** | 零本地 JSON 快照副本 #2 + `memforge-pt --clickhouse-url` | 副本 #2 直接从 FalkorDB 恢复 `161` 对象并走 `falkordb_cypher` 检索；ClickHouse SQL 直连导出 DPO 样本并捕获人工纠偏 Golden Case |
+| **真实百炼 + TypeSafe 全链路** | `qwen-plus` + `text-embedding-v3` + `qwen3-rerank` + `jev-latest` | 同义词零词面重叠召回排 #1（`reranked=True`, `0.5479` vs `0.2069`）；零手工 `delta_ops` 自主精炼直接晋升；5 维 `LLM-as-a-Judge` 精准拦截缺依据样本且 `leak_rate=0%` |
+| **容器资源占用** | 压测峰值（限额 `768m` / `256m`） | ClickHouse `421.2MiB`（CPU `3.57%`）；FalkorDB `79.9MiB`（CPU `0.83%`） |
 
 ---
 
@@ -25,60 +41,82 @@
 
 ```text
 memforge/
+├── .github/workflows/ci.yml                 # 4 阶段 CI（契约/零硬编码 + TS + Pytest + ClickHouse/FalkorDB 服务容器）
+├── deploy/
+│   ├── docker-compose.yml                   # 生产栈（ClickHouse 24.8 + FalkorDB + 多阶段预构建双运行时）
+│   ├── Dockerfile.kernel                    # Node 22 Alpine 多阶段镜像
+│   ├── Dockerfile.ontology                  # Python 3.11 + uv + FalkorDB 多阶段镜像
+│   └── init-clickhouse.sh                   # ClickHouse 目标库自动建表初始化脚本
 ├── docs/
-│   ├── architecture/
-│   │   ├── ARCHITECTURE.md                  # 终版融合架构、模块分工与 6 周实施计划
-│   │   └── assets/                          # 终版纯矢量架构图（SVG / PNG / .mmd）
-│   └── specs/
-│       ├── DOMAIN-PACK-CONTRACT.md          # Domain Pack 6 件套标准接口契约
-│       └── RSI-LEDGER-AND-GATE-SPEC.md      # ATIF 不可变账本、CAS 锁、双飞轮与回归闸门规范
-├── shared/
-│   └── contracts/
-│       ├── domain_pack.schema.json          # Domain Pack 清单 JSON Schema
-│       ├── atif_ledger.sql                  # ClickHouse 无损轨迹湖 / Decision / Reward DDL
-│       └── bitemporal_edge.py               # 双时间边 + proof_count + feedback_weight 契约
-├── domain-packs/
-│   ├── pack-ecommerce/                      # 电商领域包（导购 / 运营 / 审核单据）
-│   └── pack-engineering/                    # 内部研发领域包（CodeGraph / 规则 / CI）
-├── kernel/                                  # 主控中台（基于 TencentDB-Agent-Memory 二开）
-├── services/
-│   └── ontology-rsi/                        # 本体图谱 / 反馈入图 / Eval 闸门（基于 Cognee 二开）
-├── plugins/
-│   └── posttrain-plugin/                    # 独立解耦的内飞轮后训练插件（@memforge/posttrain-plugin）
-└── scripts/
-    └── validate_packs.py                    # 契约与 Domain Pack 一键校验脚本（uv run）
+│   ├── architecture/ARCHITECTURE.md         # 终版融合架构、模块分工与矢量架构图
+│   └── specs/                               # Domain Pack 6 件套契约 & RSI 账本与闸门规范
+├── shared/contracts/                        # JSON Schema / ClickHouse 4 表 DDL / 双时序证据边契约
+├── domain-packs/                            # pack-ecommerce / pack-engineering 声明式领域包
+├── kernel/                                  # 主控中台 9 包（contracts/domain-pack/pii-defense/ledger/decision/core/knowledge/panel/proxy）
+├── services/ontology-rsi/                   # 双时序本体、混合语义重排、FalkorDB 沙箱与双盲评测闸门
+├── plugins/posttrain-plugin/                # 独立解耦的内飞轮后训练插件（ms-swift / LLaMA-Factory / Unsloth + vLLM）
+└── scripts/                                 # validate_packs / e2e_full_platform / live_provider_smoke / stress_test_persistence / dev_start
 ```
 
 ---
 
-## 快速校验与一键全链路联调
+## 快速启动与验证
+
+### 1. 本地零 Docker 一键校验与开发启动
 
 ```powershell
-$env:UV_CACHE_DIR="F:\cache\uv"
-$env:UV_NO_EDITABLE="1"
+# Windows 推荐将缓存定向至非系统盘
+$env:UV_CACHE_DIR="F:\cache\uv"; $env:UV_NO_EDITABLE="1"
+$env:npm_config_store_dir="F:\cache\pnpm-store"
 
-# 1. 契约与双 Domain Pack 校验（pack-ecommerce 25 题 + pack-engineering 15 题）
+# 契约与双 Domain Pack 校验
 uv run scripts/validate_packs.py
 
-# 2. 跨进程全平台双飞轮 E2E 联调（同时拉起 kernel/proxy + ontology-rsi + memforge-pt CLI）
+# 全仓单元测试
+cd kernel; pnpm install --frozen-lockfile; pnpm typecheck; pnpm test; cd ..
+cd services\ontology-rsi; uv sync --extra dev --extra falkordb; uv run pytest -v; cd ..\..
+cd plugins\posttrain-plugin; uv sync --extra dev; uv run pytest -v; cd ..\..
+
+# 跨进程全平台双飞轮 E2E 联调
 uv run scripts/e2e_full_platform.py
 
-# 3. 单独启动控制中台与内嵌控制台（浏览器打开 http://127.0.0.1:8787/panel）
-cd kernel; pnpm --filter @memforge/proxy start
+# 一键启动 ontology-rsi (:8790) + kernel/proxy (:8787) 并访问 http://127.0.0.1:8787/panel
+.\scripts\dev_start.ps1
 ```
+
+### 2. 生产 Docker Compose 启动（多阶段预构建镜像）
+
+```bash
+cp .env.example .env
+# 如宿主机 6379/8123 已被占用，可通过 MEMFORGE_*_PORT 覆写端口
+MEMFORGE_CLICKHOUSE_HTTP_PORT=18123 MEMFORGE_FALKORDB_HOST_PORT=16379 \
+  docker compose -f deploy/docker-compose.yml up -d --build
+```
+
+### 3. 真实 API 实弹验收 & ClickHouse / FalkorDB 压测
+
+```powershell
+# 使用外部 .env（严格内存加载，零密钥打印）跑 8 项实弹联调
+uv run scripts/live_provider_smoke.py --env-file F:\secrets\ai-providers.env
+
+# 针对真实 ClickHouse + FalkorDB 跑并发写入、GRAPH.COPY、ClickHouse PostTrain 与无状态副本冷恢复压测
+uv run scripts/stress_test_persistence.py --clickhouse-url http://127.0.0.1:18123 --falkordb-host 127.0.0.1 --falkordb-port 16379
+```
+
+---
 
 ## 文档导航
 
-- 架构全景与二开模块映射：[docs/architecture/ARCHITECTURE.md](./docs/architecture/ARCHITECTURE.md)
-- 领域包 6 件套接入契约：[docs/specs/DOMAIN-PACK-CONTRACT.md](./docs/specs/DOMAIN-PACK-CONTRACT.md)
-- 双飞轮账本与回归闸门规范：[docs/specs/RSI-LEDGER-AND-GATE-SPEC.md](./docs/specs/RSI-LEDGER-AND-GATE-SPEC.md)
-- 模块开发指南：[kernel/README.md](./kernel/README.md) · [services/ontology-rsi/README.md](./services/ontology-rsi/README.md) · [plugins/posttrain-plugin/README.md](./plugins/posttrain-plugin/README.md)
+- 架构全景与二开映射：[docs/architecture/ARCHITECTURE.md](./docs/architecture/ARCHITECTURE.md)
+- Domain Pack 6 件套契约：[docs/specs/DOMAIN-PACK-CONTRACT.md](./docs/specs/DOMAIN-PACK-CONTRACT.md)
+- ATIF 账本、CAS 锁与双飞轮闸门规范：[docs/specs/RSI-LEDGER-AND-GATE-SPEC.md](./docs/specs/RSI-LEDGER-AND-GATE-SPEC.md)
+- 模块指南：[kernel/README.md](./kernel/README.md) · [services/ontology-rsi/README.md](./services/ontology-rsi/README.md) · [plugins/posttrain-plugin/README.md](./plugins/posttrain-plugin/README.md)
 
 ---
 
 ## 工程红线
 
-1. **绝不部署三套记忆数据库**：保持 **2 个核心运行时**（`kernel` + `services/ontology-rsi`）+ 1 个可选离线插件（`plugins/posttrain-plugin`）。
-2. **摘要与原始轨迹彻底分离**：在线记忆（L1–L3 / 图谱）供推理；后训练只吃 `atif_ledger` 无损脱敏轨迹。
-3. **双时间防穿越 + PII 脱敏前置**：第 1 条日志就过 45 规则 + 领域 PII 脱敏；所有离线回放严格按 `as_of(turn_ts)` 查询。
-4. **本地缓存与数据均落项目内或 `F:\tmp\memforge`**，严禁写入 C 盘，严禁提交 `.env` 与明文密钥。
+1. **零业务硬编码**：严禁在 `kernel/`、`services/ontology-rsi/`、`plugins/posttrain-plugin/` 中写死任何行业实体、规则或工具名（CI 自动扫描 0 命中门禁）。
+2. **摘要与原始轨迹彻底分离**：在线 L1–L3 与图谱仅服务推理；后训练仅消费脱敏无损 `atif_ledger` 且严格按 `as_of(turn_ts)` 防时间穿越。
+3. **先门禁后晋升**：外飞轮靠克隆沙箱评测 + CAS 乐观锁晋升，内飞轮靠冻结哈希 + 原生审批 + 双盲评测 + vLLM 热挂载/秒级回滚。
+4. **零明文密钥落库/提交**：所有输入输出强制过前置 PII 脱敏/阻断防线，严禁向 Git 提交任何真实 `.env` 或密钥。

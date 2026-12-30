@@ -41,13 +41,10 @@ services:
       retries: 12
 
   ontology-rsi:
-    image: python:3.11-slim
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.ontology
     container_name: ${MEMFORGE_COMPOSE_PREFIX:-memforge}-ontology-rsi
-    working_dir: /workspace/services/ontology-rsi
-    command: >
-      sh -c "pip install --no-cache-dir uv &&
-             uv sync --extra falkordb --no-editable &&
-             uv run uvicorn ontology_rsi.app:create_ontology_rsi_app --factory --host 0.0.0.0 --port 8790"
     ports:
       - "127.0.0.1:${MEMFORGE_ONTOLOGY_HOST_PORT:-8790}:8790"
     environment:
@@ -55,7 +52,6 @@ services:
       MEMFORGE_ONTOLOGY_PORT: "8790"
       MEMFORGE_FALKORDB_HOST: falkordb
       MEMFORGE_FALKORDB_PORT: "6379"
-      MEMFORGE_ONTOLOGY_STATE_PATH: /workspace/data/ontology-snapshot.json
       MEMFORGE_EMBEDDING_BASE_URL: ${MEMFORGE_EMBEDDING_BASE_URL:-}
       MEMFORGE_EMBEDDING_API_KEY: ${MEMFORGE_EMBEDDING_API_KEY:-}
       MEMFORGE_EMBEDDING_MODEL: ${MEMFORGE_EMBEDDING_MODEL:-text-embedding-v3}
@@ -65,18 +61,15 @@ services:
       MEMFORGE_JUDGE_BASE_URL: ${MEMFORGE_JUDGE_BASE_URL:-}
       MEMFORGE_JUDGE_API_KEY: ${MEMFORGE_JUDGE_API_KEY:-}
       MEMFORGE_JUDGE_MODEL: ${MEMFORGE_JUDGE_MODEL:-qwen-plus}
-    volumes:
-      - ..:/workspace
     depends_on:
       falkordb:
         condition: service_healthy
 
   kernel-proxy:
-    image: node:22-alpine
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.kernel
     container_name: ${MEMFORGE_COMPOSE_PREFIX:-memforge}-kernel-proxy
-    working_dir: /workspace/kernel
-    command: >
-      sh -c "corepack enable && pnpm install --frozen-lockfile && pnpm --filter @memforge/proxy start"
     ports:
       - "127.0.0.1:${MEMFORGE_PROXY_HOST_PORT:-8787}:8787"
     environment:
@@ -95,13 +88,16 @@ services:
       MEMFORGE_DECISION_MODEL: ${MEMFORGE_DECISION_MODEL:-hs-decide-1-flash}
       MEMFORGE_DECISION_API_KEY: ${MEMFORGE_DECISION_API_KEY:-}
       MEMFORGE_DECISION_ALLOWED_HOSTS: ${MEMFORGE_DECISION_ALLOWED_HOSTS:-}
-    volumes:
-      - ..:/workspace
+      MEMFORGE_AUTH_KEYS_JSON: ${MEMFORGE_AUTH_KEYS_JSON:-}
+      MEMFORGE_JWT_SECRET: ${MEMFORGE_JWT_SECRET:-}
+      MEMFORGE_DOMAIN_RPM_LIMIT: ${MEMFORGE_DOMAIN_RPM_LIMIT:-0}
+      MEMFORGE_VLLM_URL: ${MEMFORGE_VLLM_URL:-}
+      MEMFORGE_VLLM_API_KEY: ${MEMFORGE_VLLM_API_KEY:-}
     depends_on:
       clickhouse:
         condition: service_healthy
       ontology-rsi:
-        condition: service_started
+        condition: service_healthy
 
 volumes:
   clickhouse_data:

@@ -28,6 +28,8 @@ export interface MemoryPanelDeps {
   readonly memoryStore?: HierarchicalMemoryStore;
   readonly skillRegistry?: SkillRegistry;
   readonly listLoraRoutes?: () => readonly PanelRouteListing[];
+  readonly listAsyncJobs?: () => readonly Record<string, unknown>[];
+  readonly listCircuitBreakerTrips?: () => readonly Record<string, unknown>[];
   readonly posttrainDir?: string;
 }
 
@@ -59,6 +61,8 @@ export function mountMemoryPanelRoutes(app: Hono, deps: MemoryPanelDeps): void {
         : { L0: 0, L1: 0, L2: 0, L3: 0 },
       posttrain_runs: listPostTrainRuns(deps.posttrainDir),
       golden_candidates: listGoldenCandidates(deps.posttrainDir),
+      async_jobs: deps.listAsyncJobs ? deps.listAsyncJobs() : [],
+      circuit_breaker_trips: deps.listCircuitBreakerTrips ? deps.listCircuitBreakerTrips() : [],
     });
   });
 

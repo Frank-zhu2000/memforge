@@ -14,6 +14,7 @@ import { AtifLedgerWriter } from "@memforge/ledger";
 import { PiiDefenseEngine } from "@memforge/pii-defense";
 import { createMemForgeProxyApp } from "./app.js";
 import { loadEnvFileSafe } from "./env-loader.js";
+import { DomainRateLimiter, TenantAuthGuard } from "./security.js";
 
 async function main(): Promise<void> {
   loadEnvFileSafe(process.env.MEMFORGE_ENV_FILE);
@@ -120,6 +121,11 @@ async function main(): Promise<void> {
         })
       : undefined;
 
+  const authGuard = TenantAuthGuard.fromEnv(process.env);
+  const rateLimiter = DomainRateLimiter.fromEnv(process.env);
+  const vllmUrl = process.env.MEMFORGE_VLLM_URL?.trim() || "";
+  const vllmApiKey = process.env.MEMFORGE_VLLM_API_KEY?.trim() || "";
+
   const app = createMemForgeProxyApp({
     upstreamBaseUrl,
     ...(upstreamApiKey ? { upstreamApiKey } : {}),
@@ -132,6 +138,10 @@ async function main(): Promise<void> {
     toolGateway,
     ontologyRsiUrl,
     posttrainDir,
+    authGuard,
+    rateLimiter,
+    ...(vllmUrl ? { vllmUrl } : {}),
+    ...(vllmApiKey ? { vllmApiKey } : {}),
     ...(memoryDistiller ? { memoryDistiller } : {}),
     ...(decisionProvider ? { decisionProvider } : {}),
     logger,

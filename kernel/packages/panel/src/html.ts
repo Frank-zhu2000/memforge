@@ -611,6 +611,23 @@ export function renderMemoryPanelHtml(): string {
           <tbody id="routes-tbody"></tbody>
         </table>
       </div>
+
+      <div class="section-head" style="margin-top:1.75rem"><h2>Async Refine Jobs &amp; Auto Circuit Breaker</h2></div>
+      <div tabindex="0" role="region" aria-labelledby="cap-jobs" class="table-wrapper">
+        <table>
+          <caption id="cap-jobs">Async flywheel jobs and circuit breaker events</caption>
+          <thead>
+            <tr>
+              <th>ID</th>
+              <th>Type</th>
+              <th>Domain / Target</th>
+              <th>Status</th>
+              <th>Detail</th>
+            </tr>
+          </thead>
+          <tbody id="jobs-tbody"></tbody>
+        </table>
+      </div>
     </section>
 
     <section class="panel-view" id="view-posttrain">
@@ -951,6 +968,41 @@ export function renderMemoryPanelHtml(): string {
             '</tr>'
           ).join("");
 
+      const jobsAll = state.async_jobs || [];
+      const tripsAll = state.circuit_breaker_trips || [];
+      const jobRows = [
+        ...tripsAll
+          .filter((t) => !filterDom || t.domain_id === filterDom)
+          .map((t) => ({
+            id: t.event_id,
+            kind: "circuit_breaker",
+            target: t.domain_id + " / " + t.slot_id,
+            status: "tripped",
+            detail: t.reason + (t.refine_job_id ? " -> " + t.refine_job_id : ""),
+          })),
+        ...jobsAll
+          .filter((j) => !filterDom || j.domain_id === filterDom)
+          .map((j) => ({
+            id: j.job_id,
+            kind: "async_" + j.kind,
+            target: j.domain_id + " / " + j.page_id,
+            status: j.status,
+            detail: j.error || (j.result && j.result.outcome ? "outcome=" + j.result.outcome : j.created_at),
+          })),
+      ];
+      $("jobs-tbody").innerHTML = jobRows.length === 0
+        ? '<tr><td colspan="5" class="muted">No async refine jobs or circuit breaker trips recorded.</td></tr>'
+        : jobRows.map((row) => {
+            const cls = row.status === "succeeded" ? "state-ok" : (row.status === "failed" || row.status === "tripped" ? "state-danger" : "state-warn");
+            return '<tr>' +
+              '<th class="mono">' + esc(row.id) + '</th>' +
+              '<td data-label="Type" class="mono">' + esc(row.kind) + '</td>' +
+              '<td data-label="Domain / Target">' + esc(row.target) + '</td>' +
+              '<td data-label="Status"><span class="' + cls + '">' + esc(row.status) + '</span></td>' +
+              '<td data-label="Detail">' + esc(row.detail) + '</td>' +
+            '</tr>';
+          }).join("");
+
       $("posttrain-tbody").innerHTML = runs.length === 0
         ? '<tr><td colspan="8" class="muted">No frozen post-training runs found in data/posttrain/.</td></tr>'
         : runs.map((r) => {
@@ -1125,12 +1177,14 @@ export function renderMemoryPanelHtml(): string {
             { id: "page", label: "Page ID", value: defaultDom + "-l3-rules" },
             { id: "evidence", label: "Verified evidence summary", placeholder: "Describe verified rule update" },
             { id: "autodistill", label: "Auto-distill L1 & delta_ops via LLM", type: "checkbox", checked: false },
+            { id: "asyncmode", label: "Run asynchronously (202 background job)", type: "checkbox", checked: true },
             { id: "rule", label: "Manual delta rule item (optional when auto-distill is checked)", placeholder: "New durable rule line" },
           ],
           confirmLabel: "Run /refine",
           onConfirm: async () => {
             const dom = $("fld-domain").value.trim();
             const autoDistill = Boolean($("fld-autodistill")?.checked);
+            const asyncMode = Boolean($("fld-asyncmode")?.checked);
             const manualRule = $("fld-rule").value.trim();
             const payload = {
               page_id: $("fld-page").value.trim(),
@@ -1138,6 +1192,7 @@ export function renderMemoryPanelHtml(): string {
               is_manual_refine: true,
               hard_verified: true,
               auto_distill: autoDistill,
+              async: asyncMode,
               evidence_summary: $("fld-evidence").value.trim(),
               refresh_mode: "delta",
             };
@@ -1150,7 +1205,13 @@ export function renderMemoryPanelHtml(): string {
               body: JSON.stringify(payload),
             });
             const body = await r.json();
-            showToast(r.ok ? "Refine outcome: " + body.outcome : "Refine error: " + (body.message || r.status));
+            showToast(
+              r.status === 202
+                ? "Queued async job: " + body.job_id
+                : r.ok
+                  ? "Refine outcome: " + body.outcome
+                  : "Refine error: " + (body.message || r.status),
+            );
             await loadOverview();
           },
         });

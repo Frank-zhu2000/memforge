@@ -1,0 +1,146 @@
+name: MemForge CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  contracts-and-redline:
+    name: Contracts & Zero-Hardcode Red-Line
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.11"
+      - name: Validate shared contracts & Domain Packs
+        run: uv run scripts/validate_packs.py
+      - name: Zero-Hardcode Red-Line Scan across Core Runtimes
+        run: |
+          PATTERN='ecommerce|engineering|shopping_guide|document_audit|cn_mobile|payment_trade_token|ProductSKU|AuditRule|CodingRule|ecom_|eng_'
+          if grep -rnE "$PATTERN" \
+            kernel/packages/*/src \
+            services/ontology-rsi/src/ontology_rsi \
+            plugins/posttrain-plugin/src/posttrain_plugin; then
+            echo "::error::Domain hardcoding detected inside core runtime source!"
+            exit 1
+          fi
+          echo "Zero-Hardcode Scan: PASS"
+
+  kernel-ts:
+    name: Kernel TypeScript Build & Vitest
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+          cache-dependency-path: kernel/pnpm-lock.yaml
+      - name: Install, Typecheck & Test (9 packages)
+        working-directory: kernel
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm typecheck
+          pnpm test
+
+  python-services:
+    name: Ontology-RSI & PostTrain Pytest
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.11"
+      - name: Test services/ontology-rsi
+        working-directory: services/ontology-rsi
+        run: |
+          uv sync --frozen --extra dev --extra falkordb --no-editable
+          uv run pytest -v
+      - name: Test plugins/posttrain-plugin
+        working-directory: plugins/posttrain-plugin
+        run: |
+          uv sync --frozen --extra dev --no-editable
+          uv run pytest -v
+
+  e2e-and-persistence:
+    name: Full-Platform E2E + ClickHouse & FalkorDB Persistence
+    runs-on: ubuntu-latest
+    needs: [contracts-and-redline, kernel-ts, python-services]
+    services:
+      clickhouse:
+        image: clickhouse/clickhouse-server:24.8-alpine
+        ports:
+          - 8123:8123
+        env:
+          CLICKHOUSE_DB: memforge
+          CLICKHOUSE_USER: default
+          CLICKHOUSE_PASSWORD: ""
+          CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
+        options: >-
+          --health-cmd "wget --spider -q http://127.0.0.1:8123/ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+      falkordb:
+        image: falkordb/falkordb:latest
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+          cache-dependency-path: kernel/pnpm-lock.yaml
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.11"
+      - name: Install dependencies & build kernel
+        run: |
+          cd kernel && pnpm install --frozen-lockfile && pnpm typecheck
+          cd ../services/ontology-rsi && uv sync --frozen --extra falkordb --no-editable
+          cd ../plugins/posttrain-plugin && uv sync --frozen --no-editable
+      - name: Initialize ClickHouse memforge DDL
+        run: |
+          curl -fsS "http://127.0.0.1:8123/" --data-binary "CREATE DATABASE IF NOT EXISTS memforge"
+          python3 - <<'PY'
+          import pathlib, urllib.request
+          sql = pathlib.Path("shared/contracts/atif_ledger.sql").read_text(encoding="utf-8")
+          cleaned = "\n".join(line.split("--", 1)[0] for line in sql.splitlines())
+          for stmt in [s.strip() for s in cleaned.split(";") if s.strip()]:
+              req = urllib.request.Request("http://127.0.0.1:8123/?database=memforge", data=stmt.encode("utf-8"), method="POST")
+              with urllib.request.urlopen(req, timeout=10) as r:
+                  assert r.status == 200
+          PY
+      - name: Run Cross-Process Full-Platform Dual-Flywheel E2E
+        run: uv run scripts/e2e_full_platform.py
+      - name: Run Real ClickHouse + FalkorDB Persistence & Stateless Replica Smoke
+        run: |
+          uv run scripts/stress_test_persistence.py \
+            --clickhouse-url http://127.0.0.1:8123 \
+            --falkordb-host 127.0.0.1 \
+            --falkordb-port 6379 \
+            --concurrency 8 \
+            --chat-requests 60 \
+            --reward-requests 20 \
+            --decision-requests 12 \
+            --graph-edges 40 \
+            --clone-runs 6

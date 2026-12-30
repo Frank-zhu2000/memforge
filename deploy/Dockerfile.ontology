@@ -1,0 +1,35 @@
+# syntax=docker/dockerfile:1.7
+# Multi-stage production Dockerfile for MemForge Ontology-RSI Sidecar (Python 3.11 + FalkorDB)
+
+FROM python:3.11-slim AS builder
+WORKDIR /workspace
+ENV UV_NO_EDITABLE=1 \
+    UV_COMPILE_BYTECODE=1 \
+    PIP_NO_CACHE_DIR=1
+
+RUN pip install --no-cache-dir uv
+
+COPY shared ./shared
+COPY services/ontology-rsi/pyproject.toml services/ontology-rsi/uv.lock ./services/ontology-rsi/
+COPY services/ontology-rsi/src ./services/ontology-rsi/src
+
+WORKDIR /workspace/services/ontology-rsi
+RUN uv sync --frozen --extra falkordb --no-dev --no-editable
+
+FROM python:3.11-slim AS runtime
+WORKDIR /workspace
+ENV MEMFORGE_REPO_ROOT=/workspace \
+    MEMFORGE_ONTOLOGY_PORT=8790 \
+    PATH="/workspace/services/ontology-rsi/.venv/bin:$PATH"
+
+COPY --from=builder /workspace/services/ontology-rsi /workspace/services/ontology-rsi
+COPY shared ./shared
+COPY domain-packs ./domain-packs
+
+WORKDIR /workspace/services/ontology-rsi
+EXPOSE 8790
+
+HEALTHCHECK --interval=10s --timeout=3s --retries=5 \
+  CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8790/health', timeout=2)" || exit 1
+
+CMD ["uvicorn", "ontology_rsi.app:create_ontology_rsi_app", "--factory", "--host", "0.0.0.0", "--port", "8790"]

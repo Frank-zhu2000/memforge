@@ -9,7 +9,14 @@ import { createDecisionProvider } from "@memforge/decision";
 import { DomainIsolationGuard, DomainPackRegistry } from "@memforge/domain-pack";
 import { AtifLedgerWriter, JsonlAtifSink } from "@memforge/ledger";
 import { PiiDefenseEngine } from "@memforge/pii-defense";
-import { createMemForgeProxyApp, ProxyRoutingTable } from "../src/index.js";
+import {
+  createMemForgeProxyApp,
+  DomainRateLimiter,
+  ProxyRoutingTable,
+  RefineJobQueue,
+  signTenantJwt,
+  TenantAuthGuard,
+} from "../src/index.js";
 
 const REPO_ROOT = path.resolve(__dirname, "../../../..");
 
@@ -376,5 +383,218 @@ describe("MemForge Proxy E2E (real HTTP upstream + real hs-decide mock + real JS
     expect(gateLogs[0]?.state_redacted).toContain("[REDACTED:cn_mobile]");
     expect(gateLogs[0]?.state_redacted).not.toContain("13800138000");
     expect(gateLogs[0]?.chosen_label).toBe("conflict");
+  });
+
+  it("enforces multi-tenant auth/rate-limit, async /refine queue, auto circuit-breaker with vLLM unload, and Prometheus /metrics", async () => {
+    const registry = DomainPackRegistry.loadFromDirectory({ repoRoot: REPO_ROOT });
+    const piiDefense = new PiiDefenseEngine({ registry });
+    const ledger = AtifLedgerWriter.fromConfig({ kind: "memory" });
+    const refineQueue = new RefineJobQueue();
+
+    const vllmUnloaded: string[] = [];
+    const mockFetch: typeof fetch = async (url, init) => {
+      const u = String(url);
+      if (u.endsWith("/v1/unload_lora_adapter")) {
+        const body = JSON.parse(String(init?.body ?? "{}")) as { lora_name: string };
+        vllmUnloaded.push(body.lora_name);
+        return new Response("unloaded", { status: 200 });
+      }
+      if (u.endsWith("/v1/eval/gate")) {
+        return new Response(
+          JSON.stringify({
+            eval_run_id: "eval-cb-1",
+            passed: true,
+            pass_rate: 1.0,
+            security_leak_rate: 0.0,
+            regressed_count: 0,
+            summary: "PASS",
+          }),
+          { status: 200 },
+        );
+      }
+      if (u.endsWith("/v1/feedback/trace")) {
+        return new Response(JSON.stringify({ accepted: true }), { status: 200 });
+      }
+      if (u.endsWith("/v1/systemone")) {
+        return new Response(
+          JSON.stringify({
+            answers: {
+              memory_change: { choice: "conflict", confidence: 0.91, probabilities: { conflict: 0.91 } },
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          id: "chat-ok",
+          model: "base-llm",
+          choices: [{ message: { role: "assistant", content: "ok" } }],
+          usage: { prompt_tokens: 10, completion_tokens: 5 },
+        }),
+        { status: 200 },
+      );
+    };
+
+    const jwtSecret = "unit-test-jwt-secret-memforge";
+    const authGuard = new TenantAuthGuard({
+      apiKeys: [
+        {
+          key: "mf_ecom_key",
+          tenant_id: "tenant-ecom",
+          domains: ["ecommerce"],
+          roles: ["document_auditor", "operations"],
+          rpm: 100,
+        },
+      ],
+      jwtSecret,
+    });
+    const rateLimiter = new DomainRateLimiter(2);
+    const decisionProvider = createDecisionProvider(
+      "local-hs-decide",
+      { endpoint: "http://127.0.0.1:8000", model: "hs-decide-1-flash", timeoutMs: 2000 },
+      { fetcher: mockFetch },
+    );
+
+    const app = createMemForgeProxyApp({
+      upstreamBaseUrl: "http://127.0.0.1:9999",
+      registry,
+      piiDefense,
+      ledger,
+      ontologyRsiUrl: "http://127.0.0.1:8790",
+      decisionProvider,
+      authGuard,
+      rateLimiter,
+      refineQueue,
+      vllmUrl: "http://127.0.0.1:8001",
+      circuitBreakerMinSamples: 2,
+      fetcher: mockFetch,
+    });
+
+    // 1. Auth enforcement: missing key -> 401; wrong domain -> 403; wrong role -> 403
+    const noKey = await app.request("/v1/domains");
+    expect(noKey.status).toBe(401);
+    expect(noKey.headers.get("traceparent")).toMatch(/^00-[0-9a-f]{32}-[0-9a-f]{16}-01$/);
+
+    const crossDom = await app.request("/v1/domains/engineering/memory/assemble", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-MemForge-Api-Key": "mf_ecom_key" },
+      body: JSON.stringify({}),
+    });
+    expect(crossDom.status).toBe(403);
+
+    const crossRole = await app.request("/v1/domains/ecommerce/memory/assemble", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-MemForge-Api-Key": "mf_ecom_key",
+        "X-MemForge-Role": "shopping_guide",
+      },
+      body: JSON.stringify({}),
+    });
+    expect(crossRole.status).toBe(403);
+
+    // 2. HS256 JWT + Per-domain RPM Rate Limiter (defaultRpm=2 -> 3rd call hits 429)
+    const jwt = signTenantJwt(
+      { sub: "jwt-eng", domains: ["engineering"], exp: Math.floor(Date.now() / 1000) + 300 },
+      jwtSecret,
+    );
+    const r1 = await app.request("/v1/domains/engineering/memory/assemble", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${jwt}`, "X-MemForge-Role": "builder" },
+      body: JSON.stringify({}),
+    });
+    const r2 = await app.request("/v1/domains/engineering/memory/assemble", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${jwt}`, "X-MemForge-Role": "builder" },
+      body: JSON.stringify({}),
+    });
+    const r3 = await app.request("/v1/domains/engineering/memory/assemble", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${jwt}`, "X-MemForge-Role": "builder" },
+      body: JSON.stringify({}),
+    });
+    expect(r1.status).toBe(200);
+    expect(r2.status).toBe(200);
+    expect(r3.status).toBe(429);
+    expect(Number(r3.headers.get("Retry-After"))).toBeGreaterThanOrEqual(1);
+
+    // 3. Async /refine (202 Accepted) -> drains cleanly -> GET /v1/jobs/:jobId succeeded
+    const asyncRef = await app.request("/v1/domains/ecommerce/refine?async=true", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-MemForge-Api-Key": "mf_ecom_key",
+        "X-MemForge-Role": "document_auditor",
+      },
+      body: JSON.stringify({
+        page_id: "async-rules-page",
+        is_manual_refine: true,
+        hard_verified: true,
+        evidence_summary: "Async rule update verified",
+        delta_ops: [{ kind: "append_item", sectionId: "rules", item: "异步精炼规则条目" }],
+      }),
+    });
+    expect(asyncRef.status).toBe(202);
+    const queuedJob = (await asyncRef.json()) as { job_id: string; status: string };
+    await refineQueue.drain();
+
+    const jobPoll = await app.request(`/v1/jobs/${queuedJob.job_id}`, {
+      headers: { "X-MemForge-Api-Key": "mf_ecom_key" },
+    });
+    expect(jobPoll.status).toBe(200);
+    const doneJob = (await jobPoll.json()) as { status: string; result: { outcome: string } };
+    expect(doneJob.status).toBe("succeeded");
+    expect(doneJob.result.outcome).toBe("promoted");
+
+    // 4. Autonomous Inner -> Outer Circuit Breaker: activate LoRA canary -> mutation reward trips breaker!
+    const activate = await app.request("/v1/domains/ecommerce/routes/lora", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-MemForge-Api-Key": "mf_ecom_key" },
+      body: JSON.stringify({
+        slot_id: "ecom_doc_audit_v1",
+        lora_version: "v3.0.0",
+        target_model: "qwen3-8b-ecom-audit-v3",
+        stage: "canary",
+        canary_percent: 25,
+        eval_run_id: "eval-cb-1",
+        approval_ref: "APPR-CB-01",
+      }),
+    });
+    expect(activate.status).toBe(200);
+
+    const tripReward = await app.request("/v1/domains/ecommerce/rewards", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-MemForge-Api-Key": "mf_ecom_key" },
+      body: JSON.stringify({
+        signal_id: "audit_human_review_match",
+        reward_score: -1.0,
+        hard_verified: true,
+        lora_slot_id: "ecom_doc_audit_v1",
+        campaign_mutation_flagged: true,
+        correction_text: "大促临时新规生效，专票审单改由外飞轮补丁接管。",
+      }),
+    });
+    expect(tripReward.status).toBe(200);
+    const tripBody = (await tripReward.json()) as {
+      circuit_breaker_trips: Array<{ slot_id: string; vllm_unload_status: string; refine_job_id: string | null }>;
+    };
+    expect(tripBody.circuit_breaker_trips).toHaveLength(1);
+    expect(tripBody.circuit_breaker_trips[0]?.slot_id).toBe("ecom_doc_audit_v1");
+    expect(tripBody.circuit_breaker_trips[0]?.vllm_unload_status).toBe("unloaded");
+    expect(tripBody.circuit_breaker_trips[0]?.refine_job_id).toBeTruthy();
+    expect(vllmUnloaded).toEqual(["qwen3-8b-ecom-audit-v3"]);
+    await refineQueue.drain();
+
+    // Verify Prometheus GET /metrics exposes all expected counters & gauges
+    const metricsResp = await app.request("/metrics");
+    expect(metricsResp.status).toBe(200);
+    const prom = await metricsResp.text();
+    expect(prom).toContain("memforge_proxy_requests_total");
+    expect(prom).toContain("memforge_proxy_auth_rejects_total");
+    expect(prom).toContain("memforge_proxy_rate_limit_rejects_total");
+    expect(prom).toContain("memforge_circuit_breaker_trips_total");
+    expect(prom).toContain("memforge_refine_jobs_total");
+    expect(prom).toContain("memforge_active_lora_routes 0");
   });
 });
