@@ -73,9 +73,23 @@ def build_parser() -> argparse.ArgumentParser:
     p_app.add_argument("--reason", default="")
 
     # 3. train
-    p_tr = sub.add_parser("train", help="Stage 3: Submit approved frozen run to idle-GPU queue / DryRun")
+    p_tr = sub.add_parser("train", help="Stage 3: Submit approved frozen run to ms-swift / LLaMA-Factory / Unsloth / Kueue / DryRun")
     p_tr.add_argument("--run-id", required=True)
     p_tr.add_argument("--queue", default="idle-gpu")
+    p_tr.add_argument(
+        "--backend",
+        choices=["dry_run", "ms_swift", "llama_factory", "unsloth"],
+        default=os.environ.get("MEMFORGE_TRAINER_BACKEND", "dry_run"),
+    )
+    p_tr.add_argument(
+        "--execution-mode",
+        choices=["local_gpu", "ssh_gpu", "kueue"],
+        default=os.environ.get("MEMFORGE_TRAINER_EXECUTION_MODE", "local_gpu"),
+    )
+    p_tr.add_argument("--ssh-host", default=os.environ.get("MEMFORGE_GPU_SSH_HOST", ""))
+    p_tr.add_argument("--remote-work-dir", default=os.environ.get("MEMFORGE_GPU_REMOTE_DIR", "~/memforge-train"))
+    p_tr.add_argument("--base-model-path", default=None)
+    p_tr.add_argument("--submit-kueue", action="store_true")
 
     # 4. blind-eval
     p_ev = sub.add_parser("blind-eval", help="Stage 4: Run double-blind eval & per-case Diff via ontology-rsi")
@@ -88,11 +102,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_ev.add_argument("--sample-limit", type=int, default=None)
 
     # 5. rollout
-    p_ro = sub.add_parser("rollout", help="Stage 5: Canary/shadow/full/rollback against kernel/proxy")
+    p_ro = sub.add_parser("rollout", help="Stage 5: vLLM LoRA hot-load/unload + canary/shadow/full/rollback against kernel/proxy")
     p_ro.add_argument("--run-id", required=True)
     p_ro.add_argument("--stage", required=True, choices=["shadow", "canary", "full", "rollback"])
     p_ro.add_argument("--canary-percent", type=int, default=None)
     p_ro.add_argument("--proxy-url", default=os.environ.get("MEMFORGE_PROXY_URL", "http://127.0.0.1:8787"))
+    p_ro.add_argument("--vllm-url", default=os.environ.get("MEMFORGE_VLLM_URL", ""))
+    p_ro.add_argument("--vllm-api-key", default=os.environ.get("MEMFORGE_VLLM_API_KEY", ""))
+    p_ro.add_argument("--lora-path", default="")
+    p_ro.add_argument("--keep-vllm-loaded", action="store_true")
     p_ro.add_argument("--scenario-id", default=None)
     p_ro.add_argument("--role-id", default=None)
     p_ro.add_argument("--actor", default="memforge-pt-cli")
@@ -194,6 +212,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         manifest = dispatch_training(
             run_dir=artifacts_dir / args.run_id,
             queue=args.queue,
+            engine=args.backend,
+            execution_mode=args.execution_mode,
+            base_model_path=args.base_model_path,
+            ssh_host=args.ssh_host,
+            remote_work_dir=args.remote_work_dir,
+            submit_kueue=args.submit_kueue,
         )
         print(manifest.model_dump_json(indent=2))
         return 0
@@ -221,6 +245,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             role_id=args.role_id,
             actor=args.actor,
             reason=args.reason,
+            vllm_url=args.vllm_url,
+            vllm_api_key=args.vllm_api_key,
+            lora_path_override=args.lora_path,
+            unload_on_rollback=not args.keep_vllm_loaded,
         )
         print(manifest.model_dump_json(indent=2))
         return 0

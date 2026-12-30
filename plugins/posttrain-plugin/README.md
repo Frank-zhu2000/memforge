@@ -25,15 +25,25 @@ uv run memforge-pt prepare --domain ecommerce --slot ecom_doc_audit_v1 --since 2
 # 2. Native Approval（校验冻结哈希，记录审批单号）
 uv run memforge-pt approve --run-id <run_id> --approver ops-lead --approval-ref APPR-2026-1129-01
 
-# 3. Train（校验审批通过 → 生成 K8s Kueue 闲时作业与 TRL/veRL 配置并派发）
-uv run memforge-pt train --run-id <run_id> --queue idle-gpu
+# 3. Train（校验审批通过 → 4 种可插拔 TrainerBackend：dry_run | ms_swift | llama_factory | unsloth）
+# 3a. 无 GPU 本地联调
+uv run memforge-pt train --run-id <run_id> --backend dry_run --queue idle-gpu
+# 3b. 远端 GPU 节点 SSH 派发（使用 ~/.ssh/config 别名，自动上传冻结集、跑 ms-swift/LLaMA-Factory/Unsloth 并拉回 adapter/）
+uv run memforge-pt train --run-id <run_id> --backend ms_swift --execution-mode ssh_gpu --ssh-host <gpu-ssh-alias> --remote-work-dir ~/memforge-train
+# 3c. Kubernetes Kueue 闲时 GPU 队列
+uv run memforge-pt train --run-id <run_id> --backend llama_factory --execution-mode kueue --queue idle-gpu --submit-kueue
 
-# 4. Blind-Eval（调用 services/ontology-rsi /v1/eval/gate 输出逐题 Diff 报告）
-uv run memforge-pt blind-eval --run-id <run_id> --ontology-rsi-url http://127.0.0.1:8790
+# 4. Blind-Eval（调用 services/ontology-rsi /v1/eval/gate 输出逐题 Diff 报告，支持 deterministic / llm_judge）
+uv run memforge-pt blind-eval --run-id <run_id> --ontology-rsi-url http://127.0.0.1:8790 --eval-mode llm_judge
 
-# 5. Rollout / Rollback（调用 kernel/proxy 按域灰度切流或秒级降 0%）
-uv run memforge-pt rollout --run-id <run_id> --stage canary --canary-percent 20 --proxy-url http://127.0.0.1:8787
-uv run memforge-pt rollout --run-id <run_id> --stage rollback --reason "negative spike"
+# 5. Rollout / Rollback（联动 vLLM 动态热加载 /v1/load_lora_adapter 与秒级回滚 /v1/unload_lora_adapter）
+#    先于 GPU 节点启用：VLLM_ALLOW_RUNTIME_LORA_UPDATING=True vllm serve Qwen/Qwen3-8B --enable-lora
+uv run memforge-pt rollout --run-id <run_id> --stage canary --canary-percent 20 --proxy-url http://127.0.0.1:8787 --vllm-url http://127.0.0.1:8000
+uv run memforge-pt rollout --run-id <run_id> --stage rollback --vllm-url http://127.0.0.1:8000 --reason "negative spike"
+
+# 评测集持续回灌（从 ClickHouse/JSONL 提取人工复核负样本 → 审批入库 eval_golden_seed.jsonl）
+uv run memforge-pt harvest-golden --domain ecommerce --since 2026-11-01T00:00:00Z --clickhouse-url http://127.0.0.1:8123
+uv run memforge-pt approve-golden --domain ecommerce --candidate-id <cand_id> --approver qa-lead --approval-ref GOLD-001
 
 # 双向飞轮阈值评估（读 pack.yaml promotion_gate / fallback_trigger）
 uv run memforge-pt check-promotion --domain ecommerce --slot ecom_doc_audit_v1 --daily-calls 1500 --stable-days 16 --hard-accuracy 0.97

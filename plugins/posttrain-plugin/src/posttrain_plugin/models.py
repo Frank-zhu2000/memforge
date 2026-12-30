@@ -40,11 +40,14 @@ class ApprovalReceipt(BaseModel):
 class TrainingArtifactReceipt(BaseModel):
     backend: str
     queue: str
+    execution_mode: str = "dry_run"
     adapter_version: str
     target_model: str
+    adapter_path: str = ""
     adapter_sha256: str
     job_spec_path: str
     trainer_config_path: str
+    remote_host: str = ""
     submitted_at: datetime = Field(default_factory=utc_now)
     metrics: dict[str, Any] = Field(default_factory=dict)
 
@@ -71,6 +74,7 @@ class RolloutHistoryEntry(BaseModel):
     reason: str = ""
     at: datetime = Field(default_factory=utc_now)
     proxy_response: dict[str, Any] = Field(default_factory=dict)
+    vllm_response: dict[str, Any] | None = None
 
 
 class FrozenRunManifest(BaseModel):

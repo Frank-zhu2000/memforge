@@ -28,6 +28,124 @@ class RolloutGateError(PermissionError):
     """Raised when forward rollout is attempted without passing blind eval & approval."""
 
 
+class VllmHotSwapError(RuntimeError):
+    """Raised when vLLM dynamic LoRA hot-loading fails before traffic shift."""
+
+
+class VllmLoraClient:
+    """Client for vLLM dynamic LoRA hot-loading & unloading (`VLLM_ALLOW_RUNTIME_LORA_UPDATING=True`).
+
+    Calls official OpenAI-compatible vLLM admin endpoints:
+    - `POST /v1/load_lora_adapter`   (`{"lora_name", "lora_path"}`)
+    - `POST /v1/unload_lora_adapter` (`{"lora_name"}`)
+    - `GET  /v1/models`
+    """
+
+    def __init__(
+        self,
+        *,
+        base_url: str,
+        api_key: str = "",
+        timeout_sec: float = 30.0,
+        http_client: httpx.Client | None = None,
+    ) -> None:
+        self._base = base_url.rstrip("/")
+        if self._base.endswith("/v1"):
+            self._base = self._base[:-3]
+        self._api_key = api_key
+        self._timeout = timeout_sec
+        self._client = http_client
+
+    def _headers(self) -> dict[str, str]:
+        headers = {"Content-Type": "application/json"}
+        if self._api_key:
+            headers["Authorization"] = f"Bearer {self._api_key}"
+        return headers
+
+    def _make_client(self) -> tuple[httpx.Client, bool]:
+        if self._client is not None:
+            return self._client, False
+        is_local = "127.0.0.1" in self._base or "localhost" in self._base
+        return httpx.Client(timeout=self._timeout, trust_env=not is_local), True
+
+    def load_lora_adapter(self, *, lora_name: str, lora_path: str) -> dict[str, Any]:
+        if not lora_name.strip() or not lora_path.strip():
+            raise ValueError("Both lora_name and lora_path are required for vLLM hot-loading")
+        client, close_after = self._make_client()
+        try:
+            resp = client.post(
+                f"{self._base}/v1/load_lora_adapter",
+                headers=self._headers(),
+                json={"lora_name": lora_name, "lora_path": lora_path},
+            )
+            if resp.status_code == 400 and (
+                "already been loaded" in resp.text.lower() or "already exists" in resp.text.lower()
+            ):
+                return {"action": "load_lora_adapter", "status": "already_loaded", "lora_name": lora_name}
+            if resp.status_code >= 400:
+                raise VllmHotSwapError(
+                    f"vLLM /v1/load_lora_adapter failed (HTTP {resp.status_code}): {resp.text[:300]}"
+                )
+            return {
+                "action": "load_lora_adapter",
+                "status": "loaded",
+                "lora_name": lora_name,
+                "lora_path": lora_path,
+                "detail": resp.text.strip()[:240],
+            }
+        except VllmHotSwapError:
+            raise
+        except Exception as exc:
+            raise VllmHotSwapError(f"vLLM /v1/load_lora_adapter unreachable: {exc}") from exc
+        finally:
+            if close_after:
+                client.close()
+
+    def unload_lora_adapter(self, *, lora_name: str) -> dict[str, Any]:
+        if not lora_name.strip():
+            raise ValueError("lora_name is required for vLLM unload")
+        client, close_after = self._make_client()
+        try:
+            resp = client.post(
+                f"{self._base}/v1/unload_lora_adapter",
+                headers=self._headers(),
+                json={"lora_name": lora_name},
+            )
+            if resp.status_code in (400, 404) and (
+                "cannot be found" in resp.text.lower() or "not found" in resp.text.lower()
+            ):
+                return {"action": "unload_lora_adapter", "status": "already_unloaded", "lora_name": lora_name}
+            if resp.status_code >= 400:
+                return {
+                    "action": "unload_lora_adapter",
+                    "status": "warning_http_error",
+                    "http_status": resp.status_code,
+                    "detail": resp.text.strip()[:240],
+                }
+            return {
+                "action": "unload_lora_adapter",
+                "status": "unloaded",
+                "lora_name": lora_name,
+                "detail": resp.text.strip()[:240],
+            }
+        except Exception as exc:
+            return {"action": "unload_lora_adapter", "status": "warning_unreachable", "detail": str(exc)[:240]}
+        finally:
+            if close_after:
+                client.close()
+
+    def list_loaded_models(self) -> list[str]:
+        client, close_after = self._make_client()
+        try:
+            resp = client.get(f"{self._base}/v1/models", headers=self._headers())
+            resp.raise_for_status()
+            data = resp.json().get("data", [])
+            return [str(m.get("id", "")) for m in data if isinstance(m, dict) and m.get("id")]
+        finally:
+            if close_after:
+                client.close()
+
+
 def _render_blind_eval_diff_md(manifest: FrozenRunManifest, gate_payload: dict[str, Any]) -> str:
     lines = [
         f"# Double-Blind Evaluation Diff Report — `{manifest.run_id}`",
@@ -136,9 +254,20 @@ def rollout_model(
     role_id: str | None = None,
     actor: str = "posttrain-plugin",
     reason: str = "",
+    vllm_url: str = "",
+    vllm_api_key: str = "",
+    lora_path_override: str = "",
+    unload_on_rollback: bool = True,
     http_client: httpx.Client | None = None,
+    vllm_http_client: httpx.Client | None = None,
 ) -> FrozenRunManifest:
-    """Stage 5: Updates `kernel/proxy` domain LoRA route (`shadow|canary|full|rollback`)."""
+    """Stage 5: Zero-downtime vLLM LoRA hot-load/unload + `kernel/proxy` domain routing.
+
+    Ordering safety invariants:
+    - Forward rollout (`shadow|canary|full`): Load LoRA into vLLM FIRST -> Shift Proxy traffic SECOND.
+      If vLLM rejects the adapter, Proxy routing is untouched (zero 404 traffic impact).
+    - Emergency rollback (`rollback`): Drop Proxy traffic to 0% FIRST -> Unload LoRA from vLLM SECOND.
+    """
     manifest = load_manifest(run_dir)
 
     if stage != "rollback":
@@ -150,6 +279,22 @@ def rollout_model(
             )
         if manifest.training is None:
             raise RolloutGateError(f"Run '{manifest.run_id}' missing training artifact receipt")
+
+    vllm_client = (
+        VllmLoraClient(base_url=vllm_url, api_key=vllm_api_key, http_client=vllm_http_client)
+        if vllm_url.strip()
+        else None
+    )
+    vllm_resp: dict[str, Any] | None = None
+
+    # Forward rollout Step 1: Hot-load adapter into vLLM BEFORE exposing to Proxy traffic
+    if stage != "rollback" and vllm_client is not None:
+        assert manifest.training is not None
+        resolved_lora_path = lora_path_override.strip() or manifest.training.adapter_path or str(run_dir / "adapter")
+        vllm_resp = vllm_client.load_lora_adapter(
+            lora_name=manifest.training.target_model,
+            lora_path=resolved_lora_path,
+        )
 
     proxy_stage = "off" if stage == "rollback" else stage
     effective_percent = (
@@ -196,6 +341,10 @@ def rollout_model(
         if close_after:
             client.close()
 
+    # Rollback Step 2: After Proxy traffic is safely cut to 0%, unload LoRA from vLLM to free GPU VRAM
+    if stage == "rollback" and vllm_client is not None and unload_on_rollback and manifest.training is not None:
+        vllm_resp = vllm_client.unload_lora_adapter(lora_name=manifest.training.target_model)
+
     manifest.rollout_history.append(
         RolloutHistoryEntry(
             stage=stage,
@@ -204,6 +353,7 @@ def rollout_model(
             reason=reason,
             at=utc_now(),
             proxy_response=proxy_resp,
+            vllm_response=vllm_resp,
         )
     )
     manifest.status = "rolled_back" if stage == "rollback" else stage

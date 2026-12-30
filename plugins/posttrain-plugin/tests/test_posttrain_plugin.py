@@ -15,6 +15,7 @@ import pytest
 from posttrain_plugin.cli import main as cli_main
 from posttrain_plugin.eval_rollout import (
     RolloutGateError,
+    VllmHotSwapError,
     evaluate_fallback_circuit_breaker,
     evaluate_promotion_gate,
     rollout_model,
@@ -585,5 +586,209 @@ def test_clickhouse_reader_sql_join_and_golden_case_harvest_append() -> None:
         assert lines[1]["id"] == cand.candidate_id
         assert lines[1]["provenance"]["approval_ref"] == "APPR-GOLD-001"
         assert any("INNER JOIN external_reward_events" in s for s in captured_sqls)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_real_gpu_trainer_backends_and_vllm_hot_swap_ordering() -> None:
+    """Pure CPU offline verification (mocked ssh/subprocess + mocked vLLM HTTP — zero GPU needed)."""
+    import subprocess as _sp
+
+    tmp = _make_tmp_dir("pt-gpu-vllm-")
+    try:
+        ledger_dir = tmp / "ledger"
+        artifacts_dir = tmp / "artifacts"
+        _seed_sample_ledger(ledger_dir)
+        catalog = PostTrainPackCatalog.load_from_repo(REPO_ROOT)
+        reader = JsonlAtifLedgerReader(ledger_dir)
+
+        # 1. ms_swift over ssh_gpu (Qwen3-8B DPO for ecom_doc_audit_v1)
+        m_swift = prepare_and_freeze(
+            catalog=catalog,
+            ledger_reader=reader,
+            artifacts_root=artifacts_dir,
+            domain_id="ecommerce",
+            lora_slot_id="ecom_doc_audit_v1",
+            since=datetime(2026, 11, 1, tzinfo=timezone.utc),
+            training_mode="dpo",
+            run_id="pt-swift-ssh-01",
+        )
+        run_swift = artifacts_dir / m_swift.run_id
+        approve_run(run_dir=run_swift, approver="ml-lead", approval_ref="APPR-GPU-01")
+
+        recorded_cmds: list[list[str]] = []
+
+        def fake_ssh_runner(cmd: list[str], cwd: Path | None) -> _sp.CompletedProcess[str]:
+            recorded_cmds.append(cmd)
+            # Simulate scp pulling back real PEFT adapter files on final download step
+            if cmd[0] == "scp" and "-r" in cmd:
+                dest_dir = Path(cmd[-1])
+                dest_dir.mkdir(parents=True, exist_ok=True)
+                (dest_dir / "adapter_config.json").write_text('{"peft_type":"LORA","r":16}\n', encoding="utf-8")
+                (dest_dir / "adapter_model.safetensors").write_bytes(b"FAKE-SAFETENSORS-BYTES")
+                (dest_dir / "train_metrics.json").write_text('{"final_loss":0.231}\n', encoding="utf-8")
+            return _sp.CompletedProcess(cmd, 0, stdout="ok", stderr="")
+
+        trained_swift = dispatch_training(
+            run_dir=run_swift,
+            engine="ms_swift",
+            execution_mode="ssh_gpu",
+            ssh_host="gpu-box-01",
+            remote_work_dir="~/memforge-train",
+            command_runner=fake_ssh_runner,
+        )
+        assert trained_swift.training is not None
+        assert trained_swift.training.backend == "ms_swift"
+        assert trained_swift.training.execution_mode == "ssh_gpu"
+        assert trained_swift.training.remote_host == "gpu-box-01"
+        assert trained_swift.training.metrics["final_loss"] == 0.231
+        assert (run_swift / "train_ms_swift.jsonl").is_file()
+        swift_sh = (run_swift / "run_ms_swift.sh").read_text(encoding="utf-8")
+        assert "swift rlhf" in swift_sh and "--rlhf_type dpo" in swift_sh and "Qwen/Qwen3-8B" in swift_sh
+        assert any(c[0] == "ssh" and "BatchMode=yes" in c and "gpu-box-01" in c for c in recorded_cmds)
+
+        # 2. LLaMA-Factory in kueue mode (validates YAML + dataset_info.json + Kueue Job spec)
+        m_lf = prepare_and_freeze(
+            catalog=catalog,
+            ledger_reader=reader,
+            artifacts_root=artifacts_dir,
+            domain_id="ecommerce",
+            lora_slot_id="ecom_doc_audit_v1",
+            since=datetime(2026, 11, 1, tzinfo=timezone.utc),
+            training_mode="sft_lora",
+            run_id="pt-lf-kueue-01",
+        )
+        run_lf = artifacts_dir / m_lf.run_id
+        approve_run(run_dir=run_lf, approver="ml-lead", approval_ref="APPR-GPU-02")
+        trained_lf = dispatch_training(
+            run_dir=run_lf,
+            engine="llama_factory",
+            execution_mode="kueue",
+            queue="night-gpu",
+        )
+        assert trained_lf.training is not None and trained_lf.training.execution_mode == "kueue"
+        assert (run_lf / "dataset_info.json").is_file()
+        lf_yaml_txt = (run_lf / "llamafactory_train.yaml").read_text(encoding="utf-8")
+        assert "finetuning_type: lora" in lf_yaml_txt and "stage: sft" in lf_yaml_txt
+        kueue_txt = (run_lf / "kueue_job.yaml").read_text(encoding="utf-8")
+        assert "kueue.x-k8s.io/queue-name: night-gpu" in kueue_txt and "run_llamafactory.sh" in kueue_txt
+
+        # 3. Unsloth for 0.8B decision gate GRPO (verifies generated unsloth_train.py compiles cleanly)
+        m_unsloth = prepare_and_freeze(
+            catalog=catalog,
+            ledger_reader=reader,
+            artifacts_root=artifacts_dir,
+            domain_id="ecommerce",
+            lora_slot_id="ecom_jev_gate_v1",
+            since=datetime(2026, 11, 1, tzinfo=timezone.utc),
+            training_mode="grpo",
+            run_id="pt-unsloth-08b-01",
+        )
+        run_un = artifacts_dir / m_unsloth.run_id
+        approve_run(run_dir=run_un, approver="ml-lead", approval_ref="APPR-GPU-03")
+
+        def fake_local_unsloth(cmd: list[str], cwd: Path | None) -> _sp.CompletedProcess[str]:
+            assert cwd is not None
+            ad = cwd / "adapter"
+            ad.mkdir(parents=True, exist_ok=True)
+            (ad / "adapter_config.json").write_text('{"peft_type":"LORA"}\n', encoding="utf-8")
+            (ad / "adapter_model.safetensors").write_bytes(b"UNSLOTH-08B-WEIGHTS")
+            return _sp.CompletedProcess(cmd, 0, stdout="done", stderr="")
+
+        trained_un = dispatch_training(
+            run_dir=run_un,
+            engine="unsloth",
+            execution_mode="local_gpu",
+            command_runner=fake_local_unsloth,
+        )
+        assert trained_un.training is not None and trained_un.training.backend == "unsloth"
+        py_src = (run_un / "unsloth_train.py").read_text(encoding="utf-8")
+        compile(py_src, str(run_un / "unsloth_train.py"), "exec")
+        assert "GRPOTrainer" in py_src and "hs-decide/hs-decide-1-flash" in py_src
+
+        # 4. vLLM LoRA hot-load & rollback strict call ordering verification
+        def fake_eval_gate(_req: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                json={
+                    "eval_run_id": "eval-vllm-01",
+                    "passed": True,
+                    "pass_rate": 0.96,
+                    "baseline_pass_rate": 0.88,
+                    "min_pass_rate_required": 0.85,
+                    "security_leak_rate": 0.0,
+                    "improved_count": 2,
+                    "regressed_count": 0,
+                    "golden_dataset_sha256": m_swift.eval_sha256,
+                    "case_diffs": [],
+                    "summary": "PASS",
+                },
+            )
+
+        run_blind_eval(
+            run_dir=run_swift,
+            http_client=httpx.Client(transport=httpx.MockTransport(fake_eval_gate)),
+        )
+
+        event_order: list[str] = []
+
+        def fake_vllm_ok(req: httpx.Request) -> httpx.Response:
+            body = json.loads(req.content.decode("utf-8"))
+            if req.url.path.endswith("/v1/load_lora_adapter"):
+                event_order.append(f"vllm_load:{body['lora_name']}")
+                return httpx.Response(200, text="LoRA adapter loaded")
+            if req.url.path.endswith("/v1/unload_lora_adapter"):
+                event_order.append(f"vllm_unload:{body['lora_name']}")
+                return httpx.Response(200, text="LoRA adapter unloaded")
+            return httpx.Response(404)
+
+        def fake_proxy_ok(req: httpx.Request) -> httpx.Response:
+            body = json.loads(req.content.decode("utf-8"))
+            event_order.append(f"proxy:{body['stage']}")
+            return httpx.Response(200, json={"stage": body["stage"], "canary_percent": body["canary_percent"]})
+
+        # 4a. If vLLM rejects hot-load, Proxy MUST NOT be touched!
+        def fake_vllm_fail(_req: httpx.Request) -> httpx.Response:
+            return httpx.Response(500, text="CUDA OOM loading adapter")
+
+        with pytest.raises(VllmHotSwapError):
+            rollout_model(
+                run_dir=run_swift,
+                stage="canary",
+                canary_percent=20,
+                vllm_url="http://127.0.0.1:8000",
+                http_client=httpx.Client(transport=httpx.MockTransport(fake_proxy_ok)),
+                vllm_http_client=httpx.Client(transport=httpx.MockTransport(fake_vllm_fail)),
+            )
+        assert event_order == []
+
+        # 4b. Forward canary: vLLM load FIRST -> Proxy shift SECOND
+        ro_canary = rollout_model(
+            run_dir=run_swift,
+            stage="canary",
+            canary_percent=20,
+            vllm_url="http://127.0.0.1:8000",
+            http_client=httpx.Client(transport=httpx.MockTransport(fake_proxy_ok)),
+            vllm_http_client=httpx.Client(transport=httpx.MockTransport(fake_vllm_ok)),
+        )
+        assert ro_canary.status == "canary"
+        assert event_order[0].startswith("vllm_load:") and event_order[1] == "proxy:canary"
+        assert ro_canary.rollout_history[-1].vllm_response is not None
+        assert ro_canary.rollout_history[-1].vllm_response["status"] == "loaded"
+
+        # 4c. Rollback: Proxy drop to 0% FIRST -> vLLM unload SECOND
+        event_order.clear()
+        ro_rb = rollout_model(
+            run_dir=run_swift,
+            stage="rollback",
+            vllm_url="http://127.0.0.1:8000",
+            reason="emergency test",
+            http_client=httpx.Client(transport=httpx.MockTransport(fake_proxy_ok)),
+            vllm_http_client=httpx.Client(transport=httpx.MockTransport(fake_vllm_ok)),
+        )
+        assert ro_rb.status == "rolled_back"
+        assert event_order[0] == "proxy:off" and event_order[1].startswith("vllm_unload:")
+        assert ro_rb.rollout_history[-1].vllm_response is not None
+        assert ro_rb.rollout_history[-1].vllm_response["status"] == "unloaded"
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
