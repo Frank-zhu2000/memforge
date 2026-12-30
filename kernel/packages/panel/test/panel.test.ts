@@ -139,7 +139,7 @@ describe("@memforge/panel — Control Console & Native Approval Bridge", () => {
         posttrain_runs: Array<{ run_id: string; status: string; case_diffs: Array<{ judge_score: number }> }>;
         golden_candidates: Array<{ candidate_id: string; status: string }>;
       };
-      expect(ov.domains.map((d) => d.domain_id)).toEqual(["ecommerce", "engineering"]);
+      expect(ov.domains.map((d) => d.domain_id)).toEqual(["ecommerce", "engineering", "sre"]);
       expect(ov.posttrain_runs[0]?.run_id).toBe("pt-ecom-001");
       expect(ov.posttrain_runs[0]?.case_diffs[0]?.judge_score).toBe(0.94);
       expect(ov.golden_candidates[0]?.candidate_id).toBe("ecom-hv-999");

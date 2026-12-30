@@ -1,0 +1,132 @@
+api_version: memforge/v1
+domain_id: sre
+name: 线上稳定性与 SRE 告警排障领域包
+version: 1.0.0
+description: >-
+  面向线上值班排障、发布变更风险评估与事故复盘防回归的声明式领域包：沉淀服务依赖拓扑、
+  双时序变更封网窗口、Runbook 止血预案与告警根因链，零内核改造接入外/内双飞轮进化。
+
+scenarios:
+  - incident_triage
+  - change_risk_review
+  - postmortem_prevention
+
+isolation:
+  default_visibility: team
+  allow_cross_domain_read_from:
+    - engineering
+
+ontology:
+  module: domain-packs/pack-sre/ontology.py
+  bitemporal_required: true
+  entities:
+    - ServiceNode
+    - RunbookSOP
+    - AlertRule
+    - ChangeWindow
+    - PostmortemIncident
+  relations:
+    - DEPENDS_ON_SERVICE
+    - MONITORED_BY_ALERT
+    - MITIGATED_BY_RUNBOOK
+    - FROZEN_DURING_WINDOW
+    - TRIGGERED_INCIDENT
+    - PREVENTED_BY_GUARDRAIL
+    - SUPERSEDES_RUNBOOK
+
+tools:
+  - tool_id: sre_ontology_query
+    engine: ontology-rsi
+    description: 查询 SRE 双时序拓扑图谱（有效封网窗口、最新 Runbook、服务上下游依赖与历史故障链）
+    read_only: true
+    requires_approval: false
+    allowed_roles: [oncall_responder, change_reviewer]
+  - tool_id: sre_runbook_wiki_search
+    engine: wiki
+    description: 检索线上故障止血 SOP、值班手册与发布封网规范文档
+    read_only: true
+    requires_approval: false
+    allowed_roles: [oncall_responder, change_reviewer]
+  - tool_id: sre_alert_context_fetch
+    engine: business-adapter
+    description: 只读查询实时告警上下文、SLO 消耗速率与近 30 分钟变更记录快照
+    read_only: true
+    requires_approval: false
+    allowed_roles: [oncall_responder, change_reviewer]
+
+pii_rules:
+  inherit_base_45_rules: true
+  extension_file: domain-packs/pack-sre/pii_rules.yaml
+
+reward_signals:
+  - signal_id: mttr_recovery_verified
+    source: alertmanager_webhook
+    polarity: scalar
+    weight: 1.0
+    attribution_window_hours: 4
+    hard_verified: true
+  - signal_id: change_canary_zero_rollback
+    source: deploy_gate_monitor
+    polarity: positive
+    weight: 0.9
+    attribution_window_hours: 24
+    hard_verified: true
+  - signal_id: false_escalation_or_wrong_runbook
+    source: oncall_postmortem_audit
+    polarity: negative
+    weight: 0.95
+    attribution_window_hours: 48
+    hard_verified: true
+  - signal_id: freeze_window_violation
+    source: release_freeze_guard
+    polarity: negative
+    weight: 1.0
+    attribution_window_hours: 24
+    hard_verified: true
+
+eval_suite:
+  golden_dataset: domain-packs/pack-sre/eval_golden_seed.jsonl
+  min_pass_rate: 0.90
+  max_security_leak_rate: 0.0
+  required_categories:
+    - single_turn_grounding
+    - temporal_validity
+    - multi_hop_ontology
+    - rule_compliance
+    - abstention_security
+
+loadouts:
+  - role_id: oncall_responder
+    name: 值班告警排障 Agent
+    inject_layers: [L3_active_runbooks, L2_recent_incidents, active_skills]
+    token_budget: 2400
+    allowed_tools: [sre_ontology_query, sre_runbook_wiki_search, sre_alert_context_fetch]
+  - role_id: change_reviewer
+    name: 发布变更风险守门 Agent
+    inject_layers: [L3_freeze_windows, L2_service_dependencies, release_guard_skill]
+    token_budget: 2200
+    allowed_tools: [sre_ontology_query, sre_runbook_wiki_search, sre_alert_context_fetch]
+
+lora_slots:
+  - slot_id: sre_incident_triage_v1
+    target_task: 告警根因初判、Runbook 止血动作推荐与误报抑制
+    base_model_family: Qwen3-8B
+    training_modes: [sft_lora, dpo]
+    promotion_gate:
+      min_daily_calls: 500
+      min_stable_days: 14
+      min_accuracy: 0.93
+    fallback_trigger:
+      max_negative_rate_delta: 0.02
+      window_minutes: 30
+  - slot_id: sre_jev_gate_v1
+    target_task: Runbook 版本冲突判定、封网窗边界变化与故障复盘提炼门控
+    base_model_family: hs-decide-1-flash-0.8B
+    training_modes: [sft_lora, grpo]
+    promotion_gate:
+      min_daily_calls: 1000
+      min_stable_days: 14
+      min_accuracy: 0.94
+    fallback_trigger:
+      max_negative_rate_delta: 0.03
+      window_minutes: 30

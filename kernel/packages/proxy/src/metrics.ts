@@ -93,3 +93,154 @@ export class ProxyMetricsRegistry {
     return lines.join("\n") + "\n";
   }
 }
+
+export interface RecordedOtlpSpan {
+  readonly traceId: string;
+  readonly spanId: string;
+  readonly name: string;
+  readonly startTimeUnixNano: string;
+  readonly endTimeUnixNano: string;
+  readonly statusCode: 1 | 2;
+  readonly attributes: Readonly<Record<string, string | number | boolean>>;
+}
+
+/**
+ * Lightweight zero-dependency OpenTelemetry OTLP/HTTP JSON span exporter (`POST /v1/traces`).
+ * Batches spans asynchronously with bounded memory and fail-soft delivery (never blocks hot path).
+ */
+export class OtlpSpanExporter {
+  readonly enabled: boolean;
+  private readonly endpoint: string;
+  private readonly serviceName: string;
+  private readonly headers: Record<string, string>;
+  private readonly fetcher: typeof fetch;
+  private readonly flushThreshold: number;
+  private readonly maxBuffer: number;
+  private readonly buffer: RecordedOtlpSpan[] = [];
+  private timer: ReturnType<typeof setInterval> | null = null;
+  private exportedCount = 0;
+
+  constructor(opts: {
+    readonly endpoint?: string;
+    readonly serviceName?: string;
+    readonly headers?: Record<string, string>;
+    readonly fetcher?: typeof fetch;
+    readonly flushThreshold?: number;
+    readonly flushIntervalMs?: number;
+    readonly maxBuffer?: number;
+  } = {}) {
+    const raw = (opts.endpoint ?? "").trim().replace(/\/+$/, "");
+    this.endpoint = raw ? (raw.endsWith("/v1/traces") ? raw : `${raw}/v1/traces`) : "";
+    this.enabled = this.endpoint.length > 0;
+    this.serviceName = opts.serviceName ?? "memforge-kernel-proxy";
+    this.headers = { "Content-Type": "application/json", ...(opts.headers ?? {}) };
+    this.fetcher = opts.fetcher ?? globalThis.fetch.bind(globalThis);
+    this.flushThreshold = Math.max(1, opts.flushThreshold ?? 50);
+    this.maxBuffer = Math.max(this.flushThreshold, opts.maxBuffer ?? 1000);
+
+    const intervalMs = opts.flushIntervalMs ?? 5_000;
+    if (this.enabled && intervalMs > 0) {
+      this.timer = setInterval(() => {
+        void this.flush();
+      }, intervalMs);
+      this.timer.unref();
+    }
+  }
+
+  static fromEnv(env: Readonly<Record<string, string | undefined>> = process.env): OtlpSpanExporter {
+    const endpoint = (env.MEMFORGE_OTLP_ENDPOINT ?? env.OTEL_EXPORTER_OTLP_ENDPOINT ?? "").trim();
+    return new OtlpSpanExporter({ endpoint });
+  }
+
+  recordFromTraceparent(input: {
+    readonly traceparent: string;
+    readonly name: string;
+    readonly startMs: number;
+    readonly endMs: number;
+    readonly httpStatus: number;
+    readonly attributes: Readonly<Record<string, string | number | boolean>>;
+  }): void {
+    if (!this.enabled) return;
+    const parts = input.traceparent.split("-");
+    const traceId = parts[1] && /^[0-9a-f]{32}$/i.test(parts[1]) ? parts[1].toLowerCase() : randomBytes(16).toString("hex");
+    const spanId = parts[2] && /^[0-9a-f]{16}$/i.test(parts[2]) ? parts[2].toLowerCase() : randomBytes(8).toString("hex");
+    if (this.buffer.length >= this.maxBuffer) this.buffer.shift();
+    this.buffer.push({
+      traceId,
+      spanId,
+      name: input.name,
+      startTimeUnixNano: String(BigInt(Math.max(0, Math.floor(input.startMs))) * 1_000_000n),
+      endTimeUnixNano: String(BigInt(Math.max(0, Math.floor(input.endMs))) * 1_000_000n),
+      statusCode: input.httpStatus >= 500 ? 2 : 1,
+      attributes: input.attributes,
+    });
+    if (this.buffer.length >= this.flushThreshold) {
+      void this.flush();
+    }
+  }
+
+  async flush(): Promise<number> {
+    if (!this.enabled || this.buffer.length === 0) return 0;
+    const batch = this.buffer.splice(0, this.buffer.length);
+    const payload = {
+      resourceSpans: [
+        {
+          resource: {
+            attributes: [{ key: "service.name", value: { stringValue: this.serviceName } }],
+          },
+          scopeSpans: [
+            {
+              scope: { name: "memforge.proxy" },
+              spans: batch.map((s) => ({
+                traceId: s.traceId,
+                spanId: s.spanId,
+                name: s.name,
+                kind: 2,
+                startTimeUnixNano: s.startTimeUnixNano,
+                endTimeUnixNano: s.endTimeUnixNano,
+                status: { code: s.statusCode },
+                attributes: Object.entries(s.attributes).map(([k, v]) => ({
+                  key: k,
+                  value:
+                    typeof v === "number"
+                      ? { intValue: String(Math.round(v)) }
+                      : typeof v === "boolean"
+                        ? { boolValue: v }
+                        : { stringValue: v },
+                })),
+              })),
+            },
+          ],
+        },
+      ],
+    };
+
+    try {
+      const resp = await this.fetcher(this.endpoint, {
+        method: "POST",
+        headers: this.headers,
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(5_000),
+      });
+      if (resp.ok) {
+        this.exportedCount += batch.length;
+        return batch.length;
+      }
+    } catch {
+      // Fail-soft: never block or throw on OTLP collector outage
+    }
+    return 0;
+  }
+
+  stats(): { enabled: boolean; queued: number; exported: number } {
+    return { enabled: this.enabled, queued: this.buffer.length, exported: this.exportedCount };
+  }
+
+  async close(): Promise<void> {
+    if (this.timer) {
+      clearInterval(this.timer);
+      this.timer = null;
+    }
+    await this.flush();
+  }
+}

@@ -14,7 +14,8 @@ import { AtifLedgerWriter } from "@memforge/ledger";
 import { PiiDefenseEngine } from "@memforge/pii-defense";
 import { createMemForgeProxyApp } from "./app.js";
 import { loadEnvFileSafe } from "./env-loader.js";
-import { DomainRateLimiter, TenantAuthGuard } from "./security.js";
+import { OtlpSpanExporter } from "./metrics.js";
+import { DomainRateLimiter, PanelAdminAuthGuard, TenantAuthGuard } from "./security.js";
 
 async function main(): Promise<void> {
   loadEnvFileSafe(process.env.MEMFORGE_ENV_FILE);
@@ -122,7 +123,9 @@ async function main(): Promise<void> {
       : undefined;
 
   const authGuard = TenantAuthGuard.fromEnv(process.env);
+  const adminAuthGuard = PanelAdminAuthGuard.fromEnv(process.env);
   const rateLimiter = DomainRateLimiter.fromEnv(process.env);
+  const otlpExporter = OtlpSpanExporter.fromEnv(process.env);
   const vllmUrl = process.env.MEMFORGE_VLLM_URL?.trim() || "";
   const vllmApiKey = process.env.MEMFORGE_VLLM_API_KEY?.trim() || "";
 
@@ -139,7 +142,9 @@ async function main(): Promise<void> {
     ontologyRsiUrl,
     posttrainDir,
     authGuard,
+    adminAuthGuard,
     rateLimiter,
+    otlpExporter,
     ...(vllmUrl ? { vllmUrl } : {}),
     ...(vllmApiKey ? { vllmApiKey } : {}),
     ...(memoryDistiller ? { memoryDistiller } : {}),
@@ -159,6 +164,7 @@ async function main(): Promise<void> {
 
   const shutdown = async (): Promise<void> => {
     server.close();
+    await otlpExporter.close();
     await ledger.close();
     process.exit(0);
   };

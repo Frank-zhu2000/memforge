@@ -12,7 +12,7 @@
 
 | 子系统 | 技术栈 | 核心已落地能力 |
 | :--- | :--- | :--- |
-| **`kernel/`**（9 个 TS Workspace 包） | TypeScript / Node 22 / Hono / Zod | • OpenAI / Anthropic 透明代理 + **46 基础规则 + 领域扩展 PII 前置防线**（422 硬阻断 + 脱敏）<br>• ClickHouse 24.8 / JSONL WAL 双模 **ATIF 4 表不可变账本** + `extraction-gate` 影子开关<br>• **L0–L3 分层记忆（4 级 ACL）** + Skill 库 + CAS 乐观锁与秒级回滚 + `hs-decide` / TypeSafe `jev` 决策门<br>• **L0→L1 自主提炼与零手工 `delta_ops` 精炼** + **异步 `/refine` 队列（`202 Accepted` + 按域+页串行锁）**<br>• **内→外飞轮全自动熔断守护**（滑窗负反馈 / 大促突变 → 瞬切 `0%` → vLLM 卸载 → 自动投递 `/refine`）<br>• **多租户强鉴权（API Key + HS256 JWT 防 Header 伪造）** + 按域 RPM 限流 + **Prometheus `/metrics`** + W3C `traceparent`<br>• `/v3/tools/*` 统一工具网关（CodeGraph / Wiki / Ontology-RSI + **零硬编码只读 HTTP 业务适配器与 30s 熔断器**）<br>• 响应式 **`/panel` 运维控制台**（5 维双盲逐题 Diff 弹窗 + Judge 评分条 + CAS 版本时间线 + Golden Case 审核 + 异步任务看板） |
+| **`kernel/`**（10 个 TS Workspace 包） | TypeScript / Node 22 / Hono / Zod | • OpenAI / Anthropic 透明代理 + **46 基础规则 + 领域扩展 PII 前置防线**（422 硬阻断 + 脱敏）<br>• ClickHouse 24.8 / JSONL WAL 双模 **ATIF 4 表不可变账本** + `extraction-gate` 影子开关<br>• **L0–L3 分层记忆（4 级 ACL）** + Skill 库 + CAS 乐观锁与秒级回滚 + `hs-decide` / TypeSafe `jev` 决策门<br>• **L0→L1 自主提炼与零手工 `delta_ops` 精炼** + **异步 `/refine` 队列（`202 Accepted` + 按域+页串行锁）**<br>• **内→外飞轮全自动熔断守护**（滑窗负反馈 / 大促突变 → 瞬切 `0%` → vLLM 卸载 → 自动投递 `/refine`）<br>• **多租户强鉴权（API Key + HS256 JWT）** + **`/panel` 独立管理员鉴权**（`MEMFORGE_PANEL_ADMIN_TOKEN`） + 按域 RPM 限流 + **Prometheus `/metrics` + OTLP/HTTP Span 导出 + Grafana 看板模板**<br>• `/v3/tools/*` 统一工具网关（**支持外置 `.codegraph/` Rust CLI 直连与零依赖降级** / Wiki / Ontology-RSI / 只读 HTTP 业务适配器与 30s 熔断器）<br>• **标准 MCP Server（`@memforge/mcp`）**：零依赖 JSON-RPC 2.0 `stdio` 桥接 7 个领域无关记忆/图谱/精炼工具<br>• 响应式 **`/panel` 运维控制台**（5 维双盲逐题 Diff 弹窗 + Judge 评分条 + CAS 版本时间线 + Golden Case 审核 + 异步任务看板） |
 | **`services/ontology-rsi/`** | Python 3.11 / FastAPI / FalkorDB OSS | • **双时序证据边**（`valid_at/invalid_at` + `created_at/expired_at` + `proof_count` + `feedback_weight` 幂等更新）<br>• **FalkorDB 原生 HNSW 向量索引 + 库内双时序 Cypher 下推 + 无状态冷启动全量恢复**（去单机快照依赖）<br>• **混合语义检索 + 原生重排**（支持百炼 `text-embedding-v3` + `qwen3-rerank` 及标准 `/embeddings`、`/rerank`）<br>• **毫秒级 `GRAPH.COPY` 克隆沙箱** + **双层双盲评测闸门**（不可绕过的 Layer-1 确定性硬门禁 + Layer-2 `LLM-as-a-Judge`） |
 | **`plugins/posttrain-plugin/`**（完全解耦） | Python 3.11 / Pydantic / `memforge-pt` | • **5 阶段审批闭环**：Prepare（直连 ClickHouse SQL JOIN / JSONL + `as_of` 防穿越 + SHA-256 冻结）→ 原生审批 → Train → Blind-Eval → Rollout/Rollback<br>• **4 种可插拔 `TrainerBackend`**：`dry_run`、`ms_swift`、`llama_factory`、`unsloth`（支持 `local_gpu` / 原生 `~/.ssh/config` `ssh_gpu` / K8s `kueue`）<br>• **vLLM 动态 LoRA 热加载/卸载**（正向“先加载再切流”，回滚“先切 0% 再卸载”）<br>• **评测集持续回灌**：`harvest-golden` 从 ClickHouse/WAL 提取高价值人工纠偏坏例，审批后增量追加 `eval_golden_seed.jsonl` |
 
@@ -22,6 +22,7 @@
 
 1. **电商业务域（[domain-packs/pack-ecommerce](./domain-packs/pack-ecommerce)）**：覆盖 **导购（`shopping_guide`）**、**运营（`operations`）** 与 **审核单据（`document_audit`）** 三大场景，含 9 类双时序本体、6 条电商 PII 扩展规则、25 题 5 维黄金评测集、只读 HTTP 业务工具适配器（带熔断兜底）以及 `ecom_doc_audit_v1`（Qwen3-8B LoRA）/ `ecom_jev_gate_v1`（0.8B）槽位定义。
 2. **内部研发域（[domain-packs/pack-engineering](./domain-packs/pack-engineering)）**：面向代码资产、CodeGraph 调用链、架构 ADR、编码红线与故障复盘，含 15 题黄金评测集与 CI/PR 硬 Reward 映射，与电商域按 `domain_id` 严格单向隔离。
+3. **SRE 稳定性域（[domain-packs/pack-sre](./domain-packs/pack-sre)）**：零内核改动接入的第 3 个声明式领域包，覆盖 **值班告警排障（`incident_triage`）**、**发布封网与变更评审（`change_risk_review`）** 与 **事故防回归（`postmortem_prevention`）**，含 5 类双时序实体、K8s/跳板机凭据阻断与私有 IP 脱敏扩展、15 题 5 维评测集与只读告警适配器。
 
 ---
 
@@ -41,18 +42,19 @@
 
 ```text
 memforge/
-├── .github/workflows/ci.yml                 # 4 阶段 CI（契约/零硬编码 + TS + Pytest + ClickHouse/FalkorDB 服务容器）
+├── .github/workflows/ci.yml                 # 5 阶段 CI（契约/零硬编码 + TS + Pytest + ClickHouse/FalkorDB + Docker Buildx/GHCR）
 ├── deploy/
 │   ├── docker-compose.yml                   # 生产栈（ClickHouse 24.8 + FalkorDB + 多阶段预构建双运行时）
 │   ├── Dockerfile.kernel                    # Node 22 Alpine 多阶段镜像
 │   ├── Dockerfile.ontology                  # Python 3.11 + uv + FalkorDB 多阶段镜像
+│   ├── grafana-dashboard.json               # Prometheus + Grafana 开箱即用监控看板模板
 │   └── init-clickhouse.sh                   # ClickHouse 目标库自动建表初始化脚本
 ├── docs/
 │   ├── architecture/ARCHITECTURE.md         # 终版融合架构、模块分工与矢量架构图
 │   └── specs/                               # Domain Pack 6 件套契约 & RSI 账本与闸门规范
 ├── shared/contracts/                        # JSON Schema / ClickHouse 4 表 DDL / 双时序证据边契约
-├── domain-packs/                            # pack-ecommerce / pack-engineering 声明式领域包
-├── kernel/                                  # 主控中台 9 包（contracts/domain-pack/pii-defense/ledger/decision/core/knowledge/panel/proxy）
+├── domain-packs/                            # pack-ecommerce / pack-engineering / pack-sre 声明式领域包
+├── kernel/                                  # 主控中台 10 包（contracts/domain-pack/pii-defense/ledger/decision/core/knowledge/panel/proxy/mcp）
 ├── services/ontology-rsi/                   # 双时序本体、混合语义重排、FalkorDB 沙箱与双盲评测闸门
 ├── plugins/posttrain-plugin/                # 独立解耦的内飞轮后训练插件（ms-swift / LLaMA-Factory / Unsloth + vLLM）
 └── scripts/                                 # validate_packs / e2e_full_platform / live_provider_smoke / stress_test_persistence / dev_start
@@ -101,6 +103,26 @@ uv run scripts/live_provider_smoke.py --env-file F:\secrets\ai-providers.env
 
 # 针对真实 ClickHouse + FalkorDB 跑并发写入、GRAPH.COPY、ClickHouse PostTrain 与无状态副本冷恢复压测
 uv run scripts/stress_test_persistence.py --clickhouse-url http://127.0.0.1:18123 --falkordb-host 127.0.0.1 --falkordb-port 16379
+```
+
+### 4. 标准 MCP 客户端接入（Claude Code / Cursor / Antigravity）
+
+构建 `kernel` 后，可直接将 `@memforge/mcp` 注册为本地 `stdio` MCP Server（自动暴露 `memforge_list_domains`、`memforge_memory_put`、`memforge_memory_assemble`、`memforge_ontology_query`、`memforge_tool_list`、`memforge_tool_call`、`memforge_refine_async` 共 7 个通用工具）：
+
+```json
+{
+  "mcpServers": {
+    "memforge": {
+      "command": "node",
+      "args": ["kernel/packages/mcp/dist/cli.js"],
+      "env": {
+        "MEMFORGE_PROXY_URL": "http://127.0.0.1:8787",
+        "MEMFORGE_ONTOLOGY_RSI_URL": "http://127.0.0.1:8790",
+        "MEMFORGE_API_KEY": ""
+      }
+    }
+  }
+}
 ```
 
 ---

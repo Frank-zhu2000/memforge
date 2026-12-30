@@ -1,0 +1,20 @@
+{
+  "name": "@memforge/mcp",
+  "version": "0.1.0",
+  "description": "Standard MCP stdio server exposing MemForge L0-L3 memory, bi-temporal ontology, /v3/tools, and async /refine to external Agents",
+  "type": "module",
+  "license": "MIT",
+  "bin": {
+    "memforge-mcp": "./dist/cli.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -b",
+    "start": "node dist/cli.js"
+  }
+}

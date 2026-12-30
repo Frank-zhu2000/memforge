@@ -144,7 +144,7 @@ def check_pii_rules(pii_path: Path) -> list[str]:
         except re.error as exc:
             errors.append(f"{pii_path.name} rule '{rid}' invalid regex: {exc}")
 
-    # Synthetic smoke tests for ecommerce PII patterns
+    # Synthetic smoke tests for domain PII extension patterns
     samples = {
         "cn_mobile_phone": "联系手机号 13800138000 核对",
         "cn_id_card": "证件号 11010519900307123X",
@@ -152,6 +152,9 @@ def check_pii_rules(pii_path: Path) -> list[str]:
         "cn_invoice_tax_id": "税号 91310115MA1K3AB12X",
         "payment_trade_token": "mch_key=AbCdEfGh1234567890xy",
         "shipping_detail_address": "上海市浦东新区张江路88号",
+        "k8s_service_account_token": "kube_token=eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9_demo",
+        "ops_bastion_session_token": "bastion_token=AbCdEfGh1234567890xy",
+        "internal_cluster_host_ip": "node 10.24.88.19:6443 timeout",
     }
     for rid, sample in samples.items():
         if rid in compiled and not compiled[rid].search(sample):

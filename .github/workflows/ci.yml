@@ -3,6 +3,7 @@ name: MemForge CI
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
     branches: [main]
 
@@ -23,7 +24,7 @@ jobs:
         run: uv run scripts/validate_packs.py
       - name: Zero-Hardcode Red-Line Scan across Core Runtimes
         run: |
-          PATTERN='ecommerce|engineering|shopping_guide|document_audit|cn_mobile|payment_trade_token|ProductSKU|AuditRule|CodingRule|ecom_|eng_'
+          PATTERN='ecommerce|engineering|shopping_guide|document_audit|cn_mobile|payment_trade_token|ProductSKU|AuditRule|CodingRule|ecom_|eng_|sre_|RunbookSOP|AlertRule|ChangeWindow|PostmortemIncident'
           if grep -rnE "$PATTERN" \
             kernel/packages/*/src \
             services/ontology-rsi/src/ontology_rsi \
@@ -46,7 +47,7 @@ jobs:
           node-version: "22"
           cache: pnpm
           cache-dependency-path: kernel/pnpm-lock.yaml
-      - name: Install, Typecheck & Test (9 packages)
+      - name: Install, Typecheck & Test (10 packages)
         working-directory: kernel
         run: |
           pnpm install --frozen-lockfile
@@ -144,3 +145,48 @@ jobs:
             --decision-requests 12 \
             --graph-edges 40 \
             --clone-runs 6
+
+  docker-build-and-publish:
+    name: Docker Buildx Verify & GHCR Release
+    runs-on: ubuntu-latest
+    needs: [contracts-and-redline, kernel-ts, python-services]
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Resolve lowercase GHCR owner & image tag
+        run: |
+          OWNER_LC=$(echo "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')
+          echo "OWNER_LC=${OWNER_LC}" >> "$GITHUB_ENV"
+          echo "IMAGE_TAG=${GITHUB_REF_NAME}" >> "$GITHUB_ENV"
+      - uses: docker/setup-buildx-action@v3
+      - name: Login to GitHub Container Registry (release tags only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build (and push on v* tags) Kernel Proxy Image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/Dockerfile.kernel
+          push: ${{ startsWith(github.ref, 'refs/tags/v') }}
+          tags: |
+            ghcr.io/${{ env.OWNER_LC }}/memforge-kernel:${{ env.IMAGE_TAG }}
+            ghcr.io/${{ env.OWNER_LC }}/memforge-kernel:latest
+          cache-from: type=gha,scope=kernel
+          cache-to: type=gha,mode=max,scope=kernel
+      - name: Build (and push on v* tags) Ontology-RSI Image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/Dockerfile.ontology
+          push: ${{ startsWith(github.ref, 'refs/tags/v') }}
+          tags: |
+            ghcr.io/${{ env.OWNER_LC }}/memforge-ontology-rsi:${{ env.IMAGE_TAG }}
+            ghcr.io/${{ env.OWNER_LC }}/memforge-ontology-rsi:latest
+          cache-from: type=gha,scope=ontology
+          cache-to: type=gha,mode=max,scope=ontology

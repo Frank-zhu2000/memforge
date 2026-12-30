@@ -212,8 +212,8 @@ def main() -> int:
 
         ont_health = wait_for_health(f"{ont_url}/health")
         proxy_health = wait_for_health(f"{proxy_url}/health")
-        assert sorted(ont_health["domains"]) == ["ecommerce", "engineering"]
-        assert sorted(proxy_health["domains"]) == ["ecommerce", "engineering"]
+        assert sorted(ont_health["domains"]) == ["ecommerce", "engineering", "sre"]
+        assert sorted(proxy_health["domains"]) == ["ecommerce", "engineering", "sre"]
 
         with httpx.Client(timeout=20.0, trust_env=False) as client:
             # 2. Panel UI + Bi-temporal Ontology + /v3/tools gateway
@@ -223,7 +223,7 @@ def main() -> int:
 
             domains_meta = client.get(f"{ont_url}/v1/domains").json()["domains"]
             counts = {d["domain_id"]: d["golden_cases_count"] for d in domains_meta}
-            assert counts["ecommerce"] == 25 and counts["engineering"] == 15
+            assert counts["ecommerce"] == 25 and counts["engineering"] == 15 and counts["sre"] == 15
 
             assert (
                 client.post(

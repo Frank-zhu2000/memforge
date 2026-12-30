@@ -45,10 +45,10 @@ import {
   logExtractionSkipped,
   type ExtractionGateConfig,
 } from "./extraction-gate.js";
-import { buildTraceparent, ProxyMetricsRegistry } from "./metrics.js";
+import { buildTraceparent, OtlpSpanExporter, ProxyMetricsRegistry } from "./metrics.js";
 import { RefineJobQueue } from "./refine-queue.js";
 import { ProxyRoutingTable, type RolloutStage } from "./routing.js";
-import { DomainRateLimiter, TenantAuthGuard } from "./security.js";
+import { DomainRateLimiter, PanelAdminAuthGuard, TenantAuthGuard } from "./security.js";
 import { parseUpstreamResponse } from "./sse-parser.js";
 
 export interface MemForgeProxyConfig {
@@ -69,8 +69,10 @@ export interface MemForgeProxyConfig {
   readonly decisionProvider?: DecisionProvider;
   readonly routingTable?: ProxyRoutingTable;
   readonly authGuard?: TenantAuthGuard;
+  readonly adminAuthGuard?: PanelAdminAuthGuard;
   readonly rateLimiter?: DomainRateLimiter;
   readonly metrics?: ProxyMetricsRegistry;
+  readonly otlpExporter?: OtlpSpanExporter;
   readonly refineQueue?: RefineJobQueue;
   readonly circuitBreaker?: LoraFallbackCircuitBreaker;
   readonly vllmUrl?: string;
@@ -215,8 +217,10 @@ export function createMemForgeProxyApp(config: MemForgeProxyConfig): Hono {
 
   const upstreamBase = config.upstreamBaseUrl.replace(/\/+$/, "");
   const authGuard = config.authGuard ?? TenantAuthGuard.fromEnv({});
+  const adminAuthGuard = config.adminAuthGuard ?? PanelAdminAuthGuard.fromEnv({});
   const rateLimiter = config.rateLimiter ?? new DomainRateLimiter(0);
   const metrics = config.metrics ?? new ProxyMetricsRegistry();
+  const otlpExporter = config.otlpExporter ?? new OtlpSpanExporter();
   const refineQueue = config.refineQueue ?? new RefineJobQueue();
 
   const circuitBreaker =
@@ -319,12 +323,25 @@ export function createMemForgeProxyApp(config: MemForgeProxyConfig): Hono {
     }
 
     await next();
+    const endMs = Date.now();
     c.header("X-MemForge-Trace-Id", traceId);
     c.header("traceparent", traceparent);
     const normalizedPath = c.req.path
       .replace(/^\/v1\/domains\/[^/]+/, "/v1/domains/:domain")
       .replace(/^\/v1\/jobs\/[^/]+$/, "/v1/jobs/:jobId");
-    metrics.recordHttpRequest(reqDomain || "global", normalizedPath, c.res.status, Date.now() - t0);
+    metrics.recordHttpRequest(reqDomain || "global", normalizedPath, c.res.status, endMs - t0);
+    otlpExporter.recordFromTraceparent({
+      traceparent,
+      name: `${c.req.method} ${normalizedPath}`,
+      startMs: t0,
+      endMs,
+      httpStatus: c.res.status,
+      attributes: {
+        "memforge.domain_id": reqDomain || "global",
+        "memforge.tenant_id": auth.principal.tenantId,
+        "http.status_code": c.res.status,
+      },
+    });
   });
 
   app.use("/v3/*", async (c, next) => {
@@ -350,10 +367,45 @@ export function createMemForgeProxyApp(config: MemForgeProxyConfig): Hono {
     }
 
     await next();
+    const endMs = Date.now();
     c.header("X-MemForge-Trace-Id", traceId);
     c.header("traceparent", traceparent);
-    metrics.recordHttpRequest(reqDomain || "global", c.req.path, c.res.status, Date.now() - t0);
+    metrics.recordHttpRequest(reqDomain || "global", c.req.path, c.res.status, endMs - t0);
+    otlpExporter.recordFromTraceparent({
+      traceparent,
+      name: `${c.req.method} ${c.req.path}`,
+      startMs: t0,
+      endMs,
+      httpStatus: c.res.status,
+      attributes: {
+        "memforge.domain_id": reqDomain || "global",
+        "memforge.tenant_id": auth.principal.tenantId,
+        "http.status_code": c.res.status,
+      },
+    });
   });
+
+  // Isolated Control Plane administrator guard for `/panel` & `/api/panel/*`
+  const panelGuardMiddleware = async (c: Context, next: () => Promise<void>): Promise<Response | void> => {
+    const ok = adminAuthGuard.verify({
+      authorizationHeader: c.req.header("authorization"),
+      adminTokenHeader: c.req.header("x-memforge-admin-token"),
+    });
+    if (!ok) {
+      metrics.recordAuthReject("panel_admin_unauthorized");
+      c.header("WWW-Authenticate", 'Basic realm="MemForge Control Panel"');
+      if (c.req.path.startsWith("/api/")) {
+        return c.json(
+          { error: "admin_unauthorized", message: "Valid panel administrator credential required" },
+          401,
+        );
+      }
+      return c.text("Administrator authentication required", 401);
+    }
+    await next();
+  };
+  app.use("/panel", panelGuardMiddleware);
+  app.use("/api/panel/*", panelGuardMiddleware);
 
   // Mount MemoryPanel UI (`/panel`) & Control Plane API (`/api/panel/*`)
   mountMemoryPanelRoutes(app, {
@@ -386,6 +438,8 @@ export function createMemForgeProxyApp(config: MemForgeProxyConfig): Hono {
       domains: config.registry.listDomainIds(),
       ledger: config.ledger.stats(),
       auth_enabled: authGuard.enabled,
+      panel_admin_auth_enabled: adminAuthGuard.enabled,
+      otlp_enabled: otlpExporter.enabled,
       rate_limit_rpm: rateLimiter.defaultRpmLimit,
       refine_queue: refineQueue.stats(),
       circuit_breaker_trips: circuitBreaker.listTrips().length,

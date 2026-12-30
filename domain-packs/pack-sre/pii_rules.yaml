@@ -1,0 +1,22 @@
+# SRE Operations Secret & Internal Infrastructure Redaction Extensions (merged on top of Kernel base rules)
+version: "1.0"
+domain_id: sre
+
+rules:
+  - id: k8s_service_account_token
+    description: Kubernetes ServiceAccount / kubeconfig Bearer 凭据
+    pattern: '(?i)(?:kube_token|k8s_sa_token|kubeconfig_token)["''\s:=]+[A-Za-z0-9_\-\.]{16,}'
+    action: block
+    replacement: "[BLOCKED:k8s_sa_token]"
+
+  - id: ops_bastion_session_token
+    description: 跳板机 / 堡垒机一次性会话密钥或紧急授权令牌
+    pattern: '(?i)(?:bastion_token|ops_session_secret|breakglass_key)["''\s:=]+[A-Za-z0-9_\-]{16,}'
+    action: block
+    replacement: "[BLOCKED:bastion_secret]"
+
+  - id: internal_cluster_host_ip
+    description: 内网生产节点私有 IPv4 与端口（10.x / 172.16-31.x / 192.168.x）
+    pattern: '(?<!\d)(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3})(?::\d{2,5})?(?!\d)'
+    action: redact
+    replacement: "[REDACTED:internal_host_ip]"

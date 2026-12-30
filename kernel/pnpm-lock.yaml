@@ -91,6 +91,8 @@ importers:
         specifier: workspace:*
         version: link:../contracts
 
+  packages/mcp: {}
+
   packages/panel:
     dependencies:
       '@memforge/contracts':

@@ -14,7 +14,7 @@ describe("DomainPackRegistry & DomainIsolationGuard", () => {
   it("loads all real repository domain packs declaratively", () => {
     const registry = DomainPackRegistry.loadFromDirectory({ repoRoot: REPO_ROOT });
     const ids = registry.listDomainIds();
-    expect(ids).toEqual(["ecommerce", "engineering"]);
+    expect(ids).toEqual(["ecommerce", "engineering", "sre"]);
 
     const ecom = registry.require("ecommerce");
     expect(ecom.manifest.api_version).toBe("memforge/v1");
@@ -24,6 +24,10 @@ describe("DomainPackRegistry & DomainIsolationGuard", () => {
     const eng = registry.require("engineering");
     expect(eng.piiExtension).toBeNull();
     expect(eng.manifest.isolation.allow_cross_domain_read_from).toEqual(["ecommerce"]);
+
+    const sre = registry.require("sre");
+    expect(sre.piiExtension?.rules.length).toBe(3);
+    expect(sre.manifest.isolation.allow_cross_domain_read_from).toEqual(["engineering"]);
   });
 
   it("enforces fail-closed domain, role, scenario, tool, and LoRA slot isolation", () => {

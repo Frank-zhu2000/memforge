@@ -12,6 +12,8 @@ import { PiiDefenseEngine } from "@memforge/pii-defense";
 import {
   createMemForgeProxyApp,
   DomainRateLimiter,
+  OtlpSpanExporter,
+  PanelAdminAuthGuard,
   ProxyRoutingTable,
   RefineJobQueue,
   signTenantJwt,
@@ -200,7 +202,7 @@ describe("MemForge Proxy E2E (real HTTP upstream + real hs-decide mock + real JS
     const healthResp = await app.request("/health");
     expect(healthResp.status).toBe(200);
     const healthJson = (await healthResp.json()) as { domains: string[] };
-    expect(healthJson.domains).toEqual(["ecommerce", "engineering"]);
+    expect(healthJson.domains).toEqual(["ecommerce", "engineering", "sre"]);
 
     // 2. Unknown domain fail-closed (403)
     const unknownResp = await app.request("/v1/domains/unknown_biz/chat/completions", {
@@ -596,5 +598,94 @@ describe("MemForge Proxy E2E (real HTTP upstream + real hs-decide mock + real JS
     expect(prom).toContain("memforge_circuit_breaker_trips_total");
     expect(prom).toContain("memforge_refine_jobs_total");
     expect(prom).toContain("memforge_active_lora_routes 0");
+  });
+
+  it("enforces isolated /panel administrator authentication and exports OTLP/HTTP trace spans", async () => {
+    const registry = DomainPackRegistry.loadFromDirectory({ repoRoot: REPO_ROOT });
+    const piiDefense = new PiiDefenseEngine({ registry });
+    const ledger = AtifLedgerWriter.fromConfig({ kind: "memory" });
+
+    const otlpBatches: Array<{ url: string; payload: Record<string, unknown> }> = [];
+    const otlpFetch: typeof fetch = async (url, init) => {
+      otlpBatches.push({
+        url: String(url),
+        payload: JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>,
+      });
+      return new Response("{}", { status: 200 });
+    };
+
+    const otlpExporter = new OtlpSpanExporter({
+      endpoint: "http://127.0.0.1:4318",
+      flushThreshold: 10,
+      flushIntervalMs: 0,
+      fetcher: otlpFetch,
+    });
+
+    const authGuard = new TenantAuthGuard({
+      apiKeys: [{ key: "mf_tenant_only", tenant_id: "t1", domains: ["ecommerce"] }],
+    });
+    const adminAuthGuard = new PanelAdminAuthGuard("panel-super-admin-token");
+
+    const app = createMemForgeProxyApp({
+      upstreamBaseUrl: "http://127.0.0.1:9999",
+      registry,
+      piiDefense,
+      ledger,
+      authGuard,
+      adminAuthGuard,
+      otlpExporter,
+    });
+
+    // 1. /health reports both admin auth & OTLP enabled
+    const health = (await (await app.request("/health")).json()) as {
+      panel_admin_auth_enabled: boolean;
+      otlp_enabled: boolean;
+    };
+    expect(health.panel_admin_auth_enabled).toBe(true);
+    expect(health.otlp_enabled).toBe(true);
+
+    // 2. /panel & /api/panel/* reject unauthenticated and tenant-key callers
+    const panelUnauth = await app.request("/panel");
+    expect(panelUnauth.status).toBe(401);
+    expect(panelUnauth.headers.get("WWW-Authenticate")).toContain("Basic");
+
+    const apiTenantKey = await app.request("/api/panel/overview", {
+      headers: { "X-MemForge-Api-Key": "mf_tenant_only" },
+    });
+    expect(apiTenantKey.status).toBe(401);
+
+    // 3. Valid Basic Auth on /panel, Bearer & X-MemForge-Admin-Token on /api/panel/overview succeed
+    const basicHeader = `Basic ${Buffer.from("admin:panel-super-admin-token", "utf8").toString("base64")}`;
+    expect((await app.request("/panel", { headers: { Authorization: basicHeader } })).status).toBe(200);
+    expect(
+      (await app.request("/api/panel/overview", { headers: { Authorization: "Bearer panel-super-admin-token" } }))
+        .status,
+    ).toBe(200);
+    expect(
+      (
+        await app.request("/api/panel/overview", {
+          headers: { "X-MemForge-Admin-Token": "panel-super-admin-token" },
+        })
+      ).status,
+    ).toBe(200);
+
+    // 4. Traced /v1 request emits valid OTLP/HTTP JSON resourceSpans on flush
+    const traceparent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+    const apiRes = await app.request("/v1/domains", {
+      headers: { "X-MemForge-Api-Key": "mf_tenant_only", traceparent },
+    });
+    expect(apiRes.status).toBe(200);
+    expect(apiRes.headers.get("traceparent")).toBe(traceparent);
+
+    const exported = await otlpExporter.flush();
+    expect(exported).toBe(1);
+    expect(otlpBatches).toHaveLength(1);
+    expect(otlpBatches[0]?.url).toBe("http://127.0.0.1:4318/v1/traces");
+    const resourceSpans = otlpBatches[0]?.payload.resourceSpans as Array<{
+      scopeSpans: Array<{ spans: Array<{ traceId: string; spanId: string }> }>;
+    }>;
+    expect(resourceSpans[0]?.scopeSpans[0]?.spans[0]?.traceId).toBe("4bf92f3577b34da6a3ce929d0e0e4736");
+    expect(resourceSpans[0]?.scopeSpans[0]?.spans[0]?.spanId).toBe("00f067aa0ba902b7");
+    await otlpExporter.close();
   });
 });

@@ -1,0 +1,76 @@
+{
+  "title": "MemForge Platform Observability",
+  "uid": "memforge-prod-overview",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "15s",
+  "tags": ["memforge", "agent-memory", "rsi"],
+  "panels": [
+    {
+      "id": 1,
+      "title": "Proxy Request Rate by Domain",
+      "type": "timeseries",
+      "gridPos": { "x": 0, "y": 0, "w": 12, "h": 8 },
+      "targets": [
+        {
+          "expr": "sum by (domain, status) (rate(memforge_proxy_requests_total[1m]))",
+          "legendFormat": "{{domain}} ({{status}})"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "title": "Proxy Average Latency (ms) by Domain",
+      "type": "timeseries",
+      "gridPos": { "x": 12, "y": 0, "w": 12, "h": 8 },
+      "targets": [
+        {
+          "expr": "sum by (domain) (rate(memforge_proxy_request_duration_ms_sum[5m])) / clamp_min(sum by (domain) (rate(memforge_proxy_request_duration_ms_count[5m])), 1)",
+          "legendFormat": "{{domain}}"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "title": "PII Hard Blocks / Auth Rejects / Rate Limit 429",
+      "type": "timeseries",
+      "gridPos": { "x": 0, "y": 8, "w": 12, "h": 7 },
+      "targets": [
+        { "expr": "sum by (domain) (increase(memforge_proxy_pii_blocks_total[5m]))", "legendFormat": "PII block ({{domain}})" },
+        { "expr": "sum by (reason) (increase(memforge_proxy_auth_rejects_total[5m]))", "legendFormat": "Auth reject ({{reason}})" },
+        { "expr": "sum by (domain) (increase(memforge_proxy_rate_limit_rejects_total[5m]))", "legendFormat": "Rate limit 429 ({{domain}})" }
+      ]
+    },
+    {
+      "id": 4,
+      "title": "ATIF Ledger Rows (Flushed / Queued / Dropped)",
+      "type": "stat",
+      "gridPos": { "x": 12, "y": 8, "w": 12, "h": 7 },
+      "targets": [
+        { "expr": "memforge_ledger_rows_flushed", "legendFormat": "Flushed" },
+        { "expr": "memforge_ledger_rows_queued", "legendFormat": "Queued" },
+        { "expr": "memforge_ledger_rows_dropped", "legendFormat": "Dropped" }
+      ]
+    },
+    {
+      "id": 5,
+      "title": "Async Refine Queue & Completed Jobs",
+      "type": "timeseries",
+      "gridPos": { "x": 0, "y": 15, "w": 12, "h": 7 },
+      "targets": [
+        { "expr": "memforge_refine_queue_depth", "legendFormat": "Queue {{state}}" },
+        { "expr": "increase(memforge_refine_jobs_total[15m])", "legendFormat": "Completed {{status}}" }
+      ]
+    },
+    {
+      "id": 6,
+      "title": "Active LoRA Routes & Auto Circuit-Breaker Trips",
+      "type": "timeseries",
+      "gridPos": { "x": 12, "y": 15, "w": 12, "h": 7 },
+      "targets": [
+        { "expr": "memforge_active_lora_routes", "legendFormat": "Active LoRA routes" },
+        { "expr": "sum by (domain, slot) (increase(memforge_circuit_breaker_trips_total[15m]))", "legendFormat": "CB trip {{domain}}/{{slot}}" }
+      ]
+    }
+  ]
+}

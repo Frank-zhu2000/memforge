@@ -286,3 +286,62 @@ export class DomainRateLimiter {
     };
   }
 }
+
+/**
+ * Isolated Control Plane administrator guard protecting `/panel` and `/api/panel/*`.
+ * Strictly separate from tenant business API keys (`MEMFORGE_AUTH_KEYS_JSON`).
+ *
+ * Accepts:
+ * - `X-MemForge-Admin-Token: <token>`
+ * - `Authorization: Bearer <token>`
+ * - `Authorization: Basic <base64(user:token)>` (native browser Basic Auth dialog for `/panel`)
+ */
+export class PanelAdminAuthGuard {
+  readonly enabled: boolean;
+  private readonly adminToken: string;
+
+  constructor(adminToken = "") {
+    this.adminToken = adminToken.trim();
+    this.enabled = this.adminToken.length > 0;
+  }
+
+  static fromEnv(env: Readonly<Record<string, string | undefined>> = process.env): PanelAdminAuthGuard {
+    return new PanelAdminAuthGuard(env.MEMFORGE_PANEL_ADMIN_TOKEN ?? "");
+  }
+
+  private constantEquals(candidate: string): boolean {
+    const a = Buffer.from(candidate, "utf8");
+    const b = Buffer.from(this.adminToken, "utf8");
+    return a.length === b.length && timingSafeEqual(a, b);
+  }
+
+  verify(input: {
+    readonly authorizationHeader?: string | undefined;
+    readonly adminTokenHeader?: string | undefined;
+  }): boolean {
+    if (!this.enabled) return true;
+
+    const direct = (input.adminTokenHeader ?? "").trim();
+    if (direct && this.constantEquals(direct)) return true;
+
+    const auth = (input.authorizationHeader ?? "").trim();
+    if (!auth) return false;
+
+    const bearer = /^Bearer\s+(.+)$/i.exec(auth);
+    if (bearer?.[1] && this.constantEquals(bearer[1].trim())) return true;
+
+    const basic = /^Basic\s+(.+)$/i.exec(auth);
+    if (basic?.[1]) {
+      try {
+        const decoded = Buffer.from(basic[1].trim(), "base64").toString("utf8");
+        const colonIdx = decoded.indexOf(":");
+        const password = colonIdx >= 0 ? decoded.slice(colonIdx + 1) : decoded;
+        if (password && this.constantEquals(password)) return true;
+      } catch {
+        return false;
+      }
+    }
+
+    return false;
+  }
+}

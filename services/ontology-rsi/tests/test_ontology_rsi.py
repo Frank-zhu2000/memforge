@@ -32,7 +32,7 @@ def test_bitemporal_multihop_ecommerce_and_cross_domain_acl() -> None:
     # 1. Health & declarative domain discovery
     health = client.get("/health")
     assert health.status_code == 200
-    assert sorted(health.json()["domains"]) == ["ecommerce", "engineering"]
+    assert sorted(health.json()["domains"]) == ["ecommerce", "engineering", "sre"]
 
     # 2. Ingest ecommerce entities (ProductSKU -> Campaign -> CouponRule & AuditRule)
     t_start = datetime(2026, 11, 1, 0, 0, tzinfo=timezone.utc)

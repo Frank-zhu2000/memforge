@@ -199,4 +199,78 @@ describe("@memforge/knowledge — /v3/tools/list & /v3/tools/call", () => {
     expect((fb3.result._adapter_meta as { fallback_reason: string }).fallback_reason).toBe("circuit_open");
     expect(failingFetch).toHaveBeenCalledTimes(2);
   });
+
+  it("delegates CodeGraph queries to external .codegraph/ Rust CLI when available and fails soft to local scanner", () => {
+    const srcRoot = path.join(REPO_ROOT, "kernel", "packages", "domain-pack", "src");
+
+    // 1. External CLI healthy -> uses external_codegraph_cli backend directly
+    const invokedArgs: string[][] = [];
+    const extEngine = new LocalCodeGraphEngine({
+      rootDir: srcRoot,
+      enableExternalCli: true,
+      externalRunner: (_cli, args) => {
+        invokedArgs.push([...args]);
+        return "Symbol: DomainIsolationGuard (kernel/packages/domain-pack/src/isolation.ts:12)\nCallers: KnowledgeToolGateway";
+      },
+    });
+    const extRes = extEngine.execute({ action: "impact", symbol: "DomainIsolationGuard" });
+    expect(extRes.backend).toBe("external_codegraph_cli");
+    expect(String(extRes.output)).toContain("DomainIsolationGuard");
+    expect(invokedArgs).toEqual([["explore", "impact DomainIsolationGuard"]]);
+
+    // 2. External CLI unavailable/throws -> fail-soft fallback to built-in regex scanner
+    const fallbackEngine = new LocalCodeGraphEngine({
+      rootDir: srcRoot,
+      enableExternalCli: true,
+      externalRunner: () => {
+        throw new Error("ENOENT: codegraph binary not found");
+      },
+    });
+    const fbRes = fallbackEngine.execute({ action: "explore", query: "DomainIsolationGuard" });
+    expect(fbRes.backend).toBe("local_regex_scanner");
+    expect(Number(fbRes.count)).toBeGreaterThanOrEqual(1);
+  });
+
+  it("serves 3rd declarative Domain Pack (pack-sre) adapter & PII defense with zero kernel code changes", async () => {
+    const registry = DomainPackRegistry.loadFromDirectory({ repoRoot: REPO_ROOT });
+    const guard = new DomainIsolationGuard(registry);
+    const piiDefense = new PiiDefenseEngine({ registry });
+    const router = new DeclarativeBusinessAdapterRouter({ registry });
+    const gateway = new KnowledgeToolGateway({
+      isolationGuard: guard,
+      piiDefense,
+      defaultBusinessAdapter: router.asHandler(),
+    });
+
+    const res = await gateway.callTool({
+      domainId: "sre",
+      roleId: "oncall_responder",
+      toolId: "sre_alert_context_fetch",
+      args: { alert_code: "ALT-GW-P99" },
+    });
+    expect(res.result.found).toBe(true);
+    expect((res.result.alert as { service: string }).service).toBe("gateway-edge");
+
+    // Cross-domain ACL: sre can read engineering, strictly denied from ecommerce
+    expect(guard.canReadDomain({ requesterDomainId: "sre", targetDomainId: "engineering" })).toBe(true);
+    expect(guard.canReadDomain({ requesterDomainId: "sre", targetDomainId: "ecommerce" })).toBe(false);
+
+    // SRE PII extension blocks k8s_service_account_token & redacts internal private IP
+    const blocked = piiDefense.screenText("kube_token=eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9_demo", {
+      domainId: "sre",
+    });
+    expect(blocked.kind).toBe("block");
+    if (blocked.kind === "block") {
+      expect(blocked.blockedRules).toContain("k8s_service_account_token");
+    }
+
+    const redacted = piiDefense.screenText("upstream node 10.24.88.19:6443 timed out", {
+      domainId: "sre",
+    });
+    expect(redacted.kind).toBe("redact");
+    if (redacted.kind === "redact") {
+      expect(redacted.ledgerText).toContain("[REDACTED:internal_host_ip]");
+      expect(redacted.ledgerText).not.toContain("10.24.88.19");
+    }
+  });
 });
