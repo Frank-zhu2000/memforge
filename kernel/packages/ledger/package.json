@@ -1,0 +1,19 @@
+{
+  "name": "@memforge/ledger",
+  "version": "0.1.0",
+  "type": "module",
+  "license": "MIT",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -b"
+  },
+  "dependencies": {
+    "@clickhouse/client": "^1.18.5",
+    "@memforge/contracts": "workspace:*"
+  }
+}

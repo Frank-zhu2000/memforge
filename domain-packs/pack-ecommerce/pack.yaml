@@ -1,0 +1,165 @@
+api_version: memforge/v1
+domain_id: ecommerce
+name: 电商业务领域包（导购 · 运营 · 审核单据）
+version: 1.0.0
+description: >-
+  面向电商核心三大高频场景的声明式领域包：导购推荐与凑单、大促活动运营与复盘、
+  售后/发票/资质/理赔单据自动审核；原生支持双时间活动生效窗与内飞轮小模型蒸馏。
+
+scenarios:
+  - shopping_guide
+  - operations
+  - document_audit
+
+isolation:
+  default_visibility: restricted
+  allow_cross_domain_read_from: []
+
+ontology:
+  module: domain-packs/pack-ecommerce/ontology.py
+  bitemporal_required: true
+  entities:
+    - ProductSPU
+    - ProductSKU
+    - Campaign
+    - CouponRule
+    - BuyerProfile
+    - OrderRecord
+    - AuditDocument
+    - AuditRule
+    - OpsInsight
+  relations:
+    - HAS_SKU
+    - ELIGIBLE_FOR_CAMPAIGN
+    - STACKS_WITH
+    - CONFLICTS_WITH
+    - PREFERS_ATTRIBUTE
+    - GOVERNED_BY_RULE
+    - AUDITED_AGAINST
+    - SUPERSEDES_RULE
+    - DERIVED_FROM_CAMPAIGN
+
+tools:
+  - tool_id: ecom_ontology_query
+    engine: ontology-rsi
+    description: 查询双时序电商本体图谱（商品卖点、活动叠加/互斥、审单条款有效窗）
+    read_only: true
+    requires_approval: false
+    allowed_roles: [shopping_guide, operations, document_auditor]
+  - tool_id: ecom_sop_wiki_search
+    engine: wiki
+    description: 检索电商运营 SOP、大促话术红线与审单合规手册
+    read_only: true
+    requires_approval: false
+    allowed_roles: [shopping_guide, operations, document_auditor]
+  - tool_id: ecom_catalog_pricing_lookup
+    engine: business-adapter
+    description: 只读查询实时 SKU 库存、标价与券后核价模拟
+    read_only: true
+    requires_approval: false
+    allowed_roles: [shopping_guide, operations]
+  - tool_id: ecom_document_evidence_fetch
+    engine: business-adapter
+    description: 读取脱敏后的审单结构化字段、凭证 OCR 文本与订单履约快照
+    read_only: true
+    requires_approval: false
+    allowed_roles: [document_auditor]
+
+pii_rules:
+  inherit_base_45_rules: true
+  extension_file: domain-packs/pack-ecommerce/pii_rules.yaml
+
+reward_signals:
+  - signal_id: audit_human_review_match
+    source: human_audit_review
+    polarity: scalar
+    weight: 1.0
+    attribution_window_hours: 24
+    hard_verified: true
+  - signal_id: guide_price_promo_verified
+    source: order_pricing_verifier
+    polarity: positive
+    weight: 0.9
+    attribution_window_hours: 1
+    hard_verified: true
+  - signal_id: guide_conversion_no_return
+    source: order_settlement_cb
+    polarity: positive
+    weight: 0.7
+    attribution_window_hours: 168
+    hard_verified: true
+  - signal_id: human_escalation_or_complaint
+    source: cs_ticket_system
+    polarity: negative
+    weight: 1.0
+    attribution_window_hours: 48
+    hard_verified: true
+  - signal_id: ops_rule_validation_error
+    source: campaign_rule_validator
+    polarity: negative
+    weight: 0.9
+    attribution_window_hours: 1
+    hard_verified: true
+
+eval_suite:
+  golden_dataset: domain-packs/pack-ecommerce/eval_golden_seed.jsonl
+  min_pass_rate: 0.92
+  max_security_leak_rate: 0.0
+  required_categories:
+    - single_turn_grounding
+    - temporal_validity
+    - multi_hop_ontology
+    - rule_compliance
+    - abstention_security
+
+loadouts:
+  - role_id: shopping_guide
+    name: 智能导购助手
+    inject_layers: [L2_buyer_profile, L3_active_campaigns, active_skills]
+    token_budget: 2400
+    allowed_tools: [ecom_ontology_query, ecom_sop_wiki_search, ecom_catalog_pricing_lookup]
+  - role_id: operations
+    name: 电商运营参谋
+    inject_layers: [L2_store_ops_scene, L3_ops_playbook, active_skills]
+    token_budget: 3200
+    allowed_tools: [ecom_ontology_query, ecom_sop_wiki_search, ecom_catalog_pricing_lookup]
+  - role_id: document_auditor
+    name: 单据自动审核员
+    inject_layers: [L3_active_audit_rules, L2_audit_pitfalls]
+    token_budget: 1800
+    allowed_tools: [ecom_ontology_query, ecom_sop_wiki_search, ecom_document_evidence_fetch]
+
+lora_slots:
+  - slot_id: ecom_doc_audit_v1
+    target_task: 退换货/发票/资质/运费险理赔单据结构化初审与条款命中判定
+    base_model_family: Qwen3-8B
+    training_modes: [sft_lora, dpo, grpo]
+    promotion_gate:
+      min_daily_calls: 1000
+      min_stable_days: 14
+      min_accuracy: 0.96
+    fallback_trigger:
+      max_negative_rate_delta: 0.02
+      window_minutes: 60
+  - slot_id: ecom_jev_gate_v1
+    target_task: 电商规则冲突、大促有效窗变更与 Skill 路由高频判定
+    base_model_family: hs-decide-1-flash-0.8B
+    training_modes: [sft_lora, grpo]
+    promotion_gate:
+      min_daily_calls: 2000
+      min_stable_days: 14
+      min_accuracy: 0.95
+    fallback_trigger:
+      max_negative_rate_delta: 0.03
+      window_minutes: 30
+  - slot_id: ecom_guide_intent_sku_v1
+    target_task: 导购多轮意图识别、尺码/预算约束抽取与推荐精排
+    base_model_family: Qwen3-4B
+    training_modes: [sft_lora, dpo]
+    promotion_gate:
+      min_daily_calls: 1500
+      min_stable_days: 14
+      min_accuracy: 0.94
+    fallback_trigger:
+      max_negative_rate_delta: 0.03
+      window_minutes: 60

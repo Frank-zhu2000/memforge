@@ -1,0 +1,123 @@
+flowchart TB
+  subgraph PACKS["L0 · 可插拔领域包"]
+    direction LR
+    P1["电商业务 Pack（pack-ecommerce）<br/>SKU/订单/大促双时序本体 · 售后规则<br/>订单/转人工硬 Reward · 客服/导购配装"]:::cPack1
+    P2["内部研发 Pack（pack-engineering）<br/>CodeGraph/ADR/故障/编码规范本体<br/>CI/单测/PR 硬 Reward · 跨会话避坑沉淀"]:::cPack2
+    P3["任意垂直域 Pack（pack-sre/finance）<br/>自定义 OWL 本体 · 领域工具与脱敏<br/>专属黄金 Eval 集 · 专属高频 LoRA 槽"]:::cPack3
+  end
+
+  subgraph L1["L1 · 统一接入层"]
+    direction LR
+    A1["多领域业务 Agent 集群<br/>按 domain_id 加载对应 Pack 与配装"]:::cAccess
+    A2["研发编码 Agent 集群<br/>Claude · Codex · Cursor · OpenCode"]:::cAccess
+    A3["MemoryPanel 管控台<br/>多域资产背包 · ACL · 原生审批流"]:::cAccess
+  end
+
+  subgraph L2["L2 · 采流与治理层"]
+    direction LR
+    B1["MemoryProxy 透明代理<br/>零代码拦全量流 · 按域路由基座/LoRA"]:::cIngest
+    B2["基础 + 领域 PII 脱敏<br/>Hindsight 45规则 + Pack 扩展正则"]:::cIngest
+    B3["4级 ACL 与影子开关<br/>domain_id/team_id 隔离 · extraction-gate"]:::cIngest
+  end
+
+  subgraph L3["L3 · 通用建模层"]
+    direction LR
+    C1["MemoryCore 分层与版本面<br/>L0→L3 · 四级 Prompt 版本库<br/>Skill 规则库 · Delta 心智页"]:::cModel
+    C2["Cognee 通用本体与双时间图<br/>热加载 Pack 本体 + 双时间失效边<br/>proof_count + feedback_weight"]:::cModel
+    C3["MemoryKnowledge 可插拔工具<br/>/v3/tools/list 挂载 CodeGraph / Wiki<br/>及各业务域专有查询工具"]:::cModel
+  end
+
+  subgraph L4["L4 · 检索与决策层"]
+    direction LR
+    D1["O(1) 领域心智页直读<br/>L2/L3 画像 · 团队规范 · 激活 Skill"]:::cRetrieve
+    D2["多路混合 + 通用 0.8B 决策<br/>BM25 + 向量 + GME 图改性 + RRF<br/>按域热切 DecisionProvider (hs-decide)"]:::cRetrieve
+    D3["工具下钻与点时防穿越<br/>/v3/tools/call 下钻代码/文档/图<br/>as_of(turn_ts) 严防训练未来穿越"]:::cRetrieve
+  end
+
+  subgraph L5["L5 · 存储与统一账本"]
+    direction LR
+    E1[("在线与工具索引存储<br/>SQLite / VDB / COS<br/>CodeGraph + Wiki 分域索引")]:::cStorage
+    E2[("双时序本体图谱存储<br/>FalkorDB (GRAPH.COPY)<br/>或 Neo4j + PGVector（按域隔离）")]:::cStorage
+    E3[("统一不可变证据账本（Ledger+CAS）<br/>ATIF 无损轨迹湖（ClickHouse + S3）<br/>CAS 版本锁 · Decision日志 · Pack硬Reward")]:::cLedger
+  end
+
+  subgraph L6["L6 · 通用双飞轮 RSI 引擎"]
+    direction LR
+
+    subgraph OUTER["外飞轮 · Harness RSI"]
+      direction TB
+      O1["① 防抖触发（内置主仓 · 秒/分）<br/>Compaction后 · 连续同错2次 · /refine"]:::cOuter
+      O2["② 旁路复盘与规则裁决<br/>近5轮账本证据 + 0.8B jev-gate"]:::cOuter
+      O3["③ 非参数进化（不改权重）<br/>Cognee 反馈入图 · 改规则/Prompt/Skill/心智页"]:::cOuter
+      O4["④ 克隆沙盒回归 + CAS 落账<br/>按域运行 Pack Eval 闸门 · 失败秒回滚"]:::cGate
+      O1 --> O2 --> O3 --> O4
+    end
+
+    subgraph BRIDGE["双向流转与统一闸门"]
+      direction TB
+      BR0["多域账本消费与强隔离<br/>按 domain_id 严格切分样本与指标"]:::cLedger
+      BR1["外 → 内 · 蒸馏晋升（Promote）<br/>某域高频调用 + 14天口径稳定<br/>→ 蒸馏进该域专属 0.8B/8B LoRA"]:::cBridge
+      BR2["内 → 外 · 突变熔断（Fallback）<br/>业务规则突变 / 研发重构掉指标<br/>→ 秒降权切回外飞轮规则兜底"]:::cFallback
+      BR3["统一不可变黄金评测框架<br/>Cognee eval_framework 挂载各域 Pack Eval<br/>双飞轮共享同一放行标准防塌缩"]:::cGate
+      BR0 --> BR1 --> BR2 --> BR3
+    end
+
+    subgraph INNER["内飞轮 · 模型后训练 RSI"]
+      direction TB
+      I1["① 按域点时导出（独立插件仓 · 小时）<br/>as_of 导出脱敏 JSONL + Pack 硬 Reward"]:::cInner
+      I2["② Prepare 冻结 + 原生审批<br/>冻结数据集/评测哈希 · 人工审批放行"]:::cInner
+      I3["③ 云端/夜间闲时多 LoRA 训练<br/>veRL/TRL · 分域训 0.8B/8B 专有 LoRA"]:::cInner
+      I4["④ 盲测逐题 Diff + 按域灰度切流<br/>过 Pack Eval 后热更新 Proxy/Decision 路由"]:::cGate
+      I1 --> I2 --> I3 --> I4
+    end
+  end
+
+  subgraph L7["L7 · 闭环回灌与多域发布"]
+    direction LR
+    F1["外飞轮 CAS 原子回灌 → L3/L4<br/>热更新对应域 Prompt/Skill/本体/心智页"]:::cOuter
+    F2["平台复用收益<br/>写 1 套内核 · 新场景 2-3 天写 Pack 接入<br/>电商/研发/运维共享双飞轮且数据零泄漏"]:::cLedger
+    F3["内飞轮按域权重热切 → L2/L4<br/>多 LoRA 独立挂载 · 互不干扰 · 秒回滚"]:::cInner
+  end
+
+  P1 -. "挂载电商 6 件套" .-> A1
+  P2 -. "挂载研发 6 件套" .-> A2
+  P3 -. "热插拔新域 Pack" .-> A3
+
+  A1 --> B1 --> C1 --> D1 --> E1
+  A2 --> B2 --> C2 --> D2 --> E2
+  A3 --> B3 --> C3 --> D3 --> E3
+
+  E1 ==> O1
+  E2 ==> BR0
+  E3 ==> I1
+
+  O4 ==> F1
+  BR3 ==> F2
+  I4 ==> F3
+
+  style PACKS  fill:#f8fafc,stroke:#334155,stroke-width:1.5px,color:#0f172a
+  style L1     fill:#fdf2f8,stroke:#f472b6,stroke-width:1.4px,color:#831843
+  style L2     fill:#ecfeff,stroke:#22d3ee,stroke-width:1.4px,color:#164e63
+  style L3     fill:#fff7ed,stroke:#fb923c,stroke-width:1.4px,color:#7c2d12
+  style L4     fill:#eff6ff,stroke:#60a5fa,stroke-width:1.4px,color:#1e3a8a
+  style L5     fill:#f5f3ff,stroke:#a78bfa,stroke-width:1.4px,color:#4c1d95
+  style L6     fill:#f8fafc,stroke:#94a3b8,stroke-width:1.4px,color:#0f172a
+  style L7     fill:#f0fdf4,stroke:#4ade80,stroke-width:1.4px,color:#14532d
+  style OUTER  fill:#fffbeb,stroke:#f59e0b,stroke-width:1.5px,color:#78350f
+  style INNER  fill:#ecfdf5,stroke:#10b981,stroke-width:1.5px,color:#065f46
+  style BRIDGE fill:#f1f5f9,stroke:#64748b,stroke-width:1.2px,color:#334155
+
+  classDef cPack1    fill:#fff7ed,stroke:#ea580c,stroke-width:1.3px,color:#18181b
+  classDef cPack2    fill:#eff6ff,stroke:#2563eb,stroke-width:1.3px,color:#18181b
+  classDef cPack3    fill:#f5f3ff,stroke:#7c3aed,stroke-width:1.3px,color:#18181b
+  classDef cAccess   fill:#ffffff,stroke:#ec4899,stroke-width:1.1px,color:#18181b
+  classDef cIngest   fill:#ffffff,stroke:#06b6d4,stroke-width:1.1px,color:#18181b
+  classDef cModel    fill:#ffffff,stroke:#f97316,stroke-width:1.1px,color:#18181b
+  classDef cRetrieve fill:#ffffff,stroke:#3b82f6,stroke-width:1.1px,color:#18181b
+  classDef cStorage  fill:#ffffff,stroke:#8b5cf6,stroke-width:1.1px,color:#18181b
+  classDef cLedger   fill:#fefce8,stroke:#ca8a04,stroke-width:1.3px,color:#18181b
+  classDef cOuter    fill:#ffffff,stroke:#f59e0b,stroke-width:1.1px,color:#18181b
+  classDef cInner    fill:#ffffff,stroke:#10b981,stroke-width:1.1px,color:#18181b
+  classDef cGate     fill:#f0fdf4,stroke:#16a34a,stroke-width:1.3px,color:#14532d
+  classDef cBridge   fill:#eff6ff,stroke:#2563eb,stroke-width:1.2px,color:#1e3a8a
+  classDef cFallback fill:#fef2f2,stroke:#dc2626,stroke-width:1.2px,color:#7f1d1d

@@ -1,0 +1,24 @@
+{
+  "name": "@memforge/panel",
+  "version": "0.1.0",
+  "type": "module",
+  "license": "MIT",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -b"
+  },
+  "dependencies": {
+    "@memforge/contracts": "workspace:*",
+    "@memforge/core": "workspace:*",
+    "@memforge/domain-pack": "workspace:*",
+    "@memforge/knowledge": "workspace:*",
+    "@memforge/ledger": "workspace:*",
+    "@memforge/pii-defense": "workspace:*",
+    "hono": "^4.7.10"
+  }
+}

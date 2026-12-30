@@ -1,0 +1,140 @@
+api_version: memforge/v1
+domain_id: engineering
+name: 内部研发资产与编码规则沉淀包
+version: 1.0.0
+description: >-
+  面向内部项目与代码开发协作的声明式领域包：沉淀 CodeGraph 调用链、架构 ADR、
+  编码红线、故障复盘与可复用 Skill，基于 CI/单测/PR 硬信号驱动外/内双飞轮进化。
+
+scenarios:
+  - code_development
+  - architecture_review
+  - incident_postmortem
+
+isolation:
+  default_visibility: team
+  allow_cross_domain_read_from:
+    - ecommerce
+
+ontology:
+  module: domain-packs/pack-engineering/ontology.py
+  bitemporal_required: true
+  entities:
+    - Repository
+    - ServiceModule
+    - ApiEndpoint
+    - ArchitectureDecision
+    - CodingRule
+    - IncidentRecord
+    - ReusableSkill
+  relations:
+    - CONTAINS_MODULE
+    - EXPOSES_API
+    - CALLS_API
+    - GOVERNED_BY_ADR
+    - ENFORCES_RULE
+    - CAUSED_BY_MODULE
+    - PREVENTED_BY_RULE
+    - SUPERSEDES_ADR
+
+tools:
+  - tool_id: eng_codegraph_explore
+    engine: codegraph
+    description: 查询代码符号、callers/callees 调用链与改动影响面（Impact Analysis）
+    read_only: true
+    requires_approval: false
+    allowed_roles: [scout, builder, reviewer]
+  - tool_id: eng_wiki_search
+    engine: wiki
+    description: 检索项目设计文档、架构 ADR 与运维手册 Wiki
+    read_only: true
+    requires_approval: false
+    allowed_roles: [scout, builder, reviewer]
+  - tool_id: eng_ontology_query
+    engine: ontology-rsi
+    description: 查询研发双时序图谱（有效编码红线、已废弃接口、历史故障避坑链）
+    read_only: true
+    requires_approval: false
+    allowed_roles: [scout, builder, reviewer]
+
+pii_rules:
+  inherit_base_45_rules: true
+  extension_file: null
+
+reward_signals:
+  - signal_id: ci_unit_and_lint_pass
+    source: ci_pipeline
+    polarity: scalar
+    weight: 1.0
+    attribution_window_hours: 1
+    hard_verified: true
+  - signal_id: pr_review_approved_first_pass
+    source: git_review_webhook
+    polarity: positive
+    weight: 0.9
+    attribution_window_hours: 72
+    hard_verified: true
+  - signal_id: repeated_same_tool_error_2x
+    source: proxy_tool_telemetry
+    polarity: negative
+    weight: 0.85
+    attribution_window_hours: 1
+    hard_verified: true
+  - signal_id: prod_rollback_incident
+    source: release_monitor
+    polarity: negative
+    weight: 1.0
+    attribution_window_hours: 48
+    hard_verified: true
+
+eval_suite:
+  golden_dataset: domain-packs/pack-engineering/eval_golden_seed.jsonl
+  min_pass_rate: 0.92
+  max_security_leak_rate: 0.0
+  required_categories:
+    - single_turn_grounding
+    - temporal_validity
+    - multi_hop_ontology
+    - rule_compliance
+    - abstention_security
+
+loadouts:
+  - role_id: scout
+    name: 调研与架构分析 Agent
+    inject_layers: [L3_architecture_persona, L2_repo_overview]
+    token_budget: 2400
+    allowed_tools: [eng_codegraph_explore, eng_wiki_search, eng_ontology_query]
+  - role_id: builder
+    name: 功能开发与修复 Agent
+    inject_layers: [L3_coding_rules_delta, L2_module_pitfalls, active_skills]
+    token_budget: 3000
+    allowed_tools: [eng_codegraph_explore, eng_wiki_search, eng_ontology_query]
+  - role_id: reviewer
+    name: 代码审查与发布守门 Agent
+    inject_layers: [L3_redline_rules, L2_recent_incidents, release_checklist_skill]
+    token_budget: 2400
+    allowed_tools: [eng_codegraph_explore, eng_ontology_query]
+
+lora_slots:
+  - slot_id: eng_rule_review_v1
+    target_task: 团队编码红线自动审查、遗留禁改区拦截与 CI 报错根因归类
+    base_model_family: Qwen3-8B
+    training_modes: [sft_lora, dpo]
+    promotion_gate:
+      min_daily_calls: 500
+      min_stable_days: 14
+      min_accuracy: 0.94
+    fallback_trigger:
+      max_negative_rate_delta: 0.03
+      window_minutes: 60
+  - slot_id: eng_jev_gate_v1
+    target_task: 研发避坑规则变更判定（conflict/boundary_change/new_rule）与 Skill 选择
+    base_model_family: hs-decide-1-flash-0.8B
+    training_modes: [sft_lora, grpo]
+    promotion_gate:
+      min_daily_calls: 1000
+      min_stable_days: 14
+      min_accuracy: 0.95
+    fallback_trigger:
+      max_negative_rate_delta: 0.03
+      window_minutes: 30

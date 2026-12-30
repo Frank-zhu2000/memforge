@@ -1,0 +1,46 @@
+# Environment & secrets (never commit)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Runtime data & local databases
+data/
+data-e2e-*
+*.log
+*.db
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+dist/
+build/
+*.egg-info/
+
+# Node / TypeScript
+node_modules/
+.pnpm-store/
+*.tsbuildinfo
+
+# Eval & training artifacts
+eval_results/
+checkpoints/
+adapters/
+*.safetensors
+*.parquet
+*.jsonl.zst
+
+# OS & IDE
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

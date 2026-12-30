@@ -1,0 +1,19 @@
+{
+  "name": "@memforge/pii-defense",
+  "version": "0.1.0",
+  "type": "module",
+  "license": "MIT",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -b"
+  },
+  "dependencies": {
+    "@memforge/contracts": "workspace:*",
+    "@memforge/domain-pack": "workspace:*"
+  }
+}

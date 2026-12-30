@@ -1,0 +1,353 @@
+"""FastAPI sidecar service for MemForge Ontology-RSI.
+
+Exposes domain-agnostic endpoints:
+- `GET  /health`
+- `GET  /v1/domains`
+- `POST /v1/domains/{domain_id}/entities`
+- `POST /v1/domains/{domain_id}/edges`
+- `POST /v1/domains/{domain_id}/query`
+- `POST /v1/feedback/trace`
+- `POST /v1/eval/gate`
+"""
+
+from __future__ import annotations
+
+import os
+from dataclasses import asdict
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Literal
+
+from fastapi import FastAPI, HTTPException
+from pydantic import BaseModel, Field, ValidationError
+
+from shared.contracts.bitemporal_edge import utc_now
+
+from . import resolve_repo_root
+from .eval_gate import CandidateInvalidationSpec, CloneSandboxEvalGate, EvalGateInput
+from .feedback import TraceFeedbackProcessor, TraceFeedbackRequest
+from .graph_store import FalkorDBCloneBridge, InMemoryBiTemporalGraphStore
+from .llm_judge import BlindEvalJudgeClient, build_judge_client_from_env
+from .pack_loader import OntologyPackRegistry
+from .semantic import EmbeddingProvider, RerankProvider, build_semantic_clients_from_env
+
+
+class EntityIngestRequest(BaseModel):
+    entities: list[dict[str, Any]] = Field(..., min_length=1)
+
+
+class EdgeIngestRequest(BaseModel):
+    edges: list[dict[str, Any]] = Field(..., min_length=1)
+    trace_id: str | None = None
+    supersede_conflicting: bool = False
+
+
+class MultiHopQueryRequest(BaseModel):
+    query: str = Field(..., min_length=1)
+    as_of: datetime | None = None
+    business_time: datetime | None = None
+    max_hops: int = Field(default=3, ge=1, le=5)
+    top_k: int = Field(default=10, ge=1, le=50)
+    relations: list[str] | None = None
+    include_cross_domain_from: list[str] = Field(default_factory=list)
+
+
+class TraceFeedbackHttpPayload(BaseModel):
+    domain_id: str
+    trace_id: str
+    jev_label: Literal["conflict", "boundary_change", "new_rule", "reinforcement", "none"]
+    feedback_text: str = ""
+    hard_verified: bool = True
+    reward_score: float = Field(default=0.0, ge=-1.0, le=1.0)
+    feedback_source: Literal["explicit", "implicit"] = "explicit"
+    used_edge_ids: list[str] = Field(default_factory=list)
+    invalidate_edge_ids: list[str] = Field(default_factory=list)
+    event_ts: datetime | None = None
+
+
+class CandidateInvalidationPayload(BaseModel):
+    edge_uuid: str
+    invalid_at: datetime
+    reason: str = "candidate_invalidation"
+
+
+class EvalGateHttpPayload(BaseModel):
+    domain_id: str
+    candidate_asset_id: str = ""
+    candidate_prompt_patch: str = ""
+    trigger_reason: str = "manual"
+    candidate_edges: list[dict[str, Any]] = Field(default_factory=list)
+    candidate_invalidations: list[CandidateInvalidationPayload] = Field(default_factory=list)
+    eval_mode: Literal["deterministic", "llm_judge"] = "deterministic"
+    candidate_model: str | None = None
+    baseline_model: str | None = None
+    sample_limit: int | None = Field(default=None, ge=1, le=200)
+
+
+def create_ontology_rsi_app(
+    *,
+    repo_root: Path | None = None,
+    store: InMemoryBiTemporalGraphStore | None = None,
+    falkordb_bridge: FalkorDBCloneBridge | None = None,
+    embedder: EmbeddingProvider | None = None,
+    reranker: RerankProvider | None = None,
+    judge_client: BlindEvalJudgeClient | None = None,
+) -> FastAPI:
+    resolved_root = (repo_root or resolve_repo_root()).resolve()
+
+    registry = OntologyPackRegistry.load_from_repo(resolved_root)
+    env_embedder, env_reranker = build_semantic_clients_from_env()
+    active_embedder = embedder if embedder is not None else env_embedder
+    active_reranker = reranker if reranker is not None else env_reranker
+    active_judge = judge_client if judge_client is not None else build_judge_client_from_env()
+
+    snapshot_env = os.environ.get("MEMFORGE_ONTOLOGY_STATE_PATH", "").strip()
+    snapshot_path = Path(snapshot_env).resolve() if snapshot_env else None
+    graph_store = store or InMemoryBiTemporalGraphStore(
+        snapshot_path=snapshot_path,
+        embedder=active_embedder,
+        reranker=active_reranker,
+    )
+    if store is None and snapshot_path is not None and snapshot_path.is_file():
+        graph_store.load_snapshot(
+            entity_classes_by_domain={p.domain_id: p.entity_classes for p in registry.list_packs()},
+            edge_class_by_domain={p.domain_id: p.edge_class for p in registry.list_packs()},
+        )
+    feedback_processor = TraceFeedbackProcessor(graph_store)
+    resolved_falkor = falkordb_bridge
+    if resolved_falkor is None:
+        falkor_host = os.environ.get("MEMFORGE_FALKORDB_HOST", "").strip()
+        if falkor_host:
+            falkor_port = int(os.environ.get("MEMFORGE_FALKORDB_PORT", "6379"))
+            try:
+                from falkordb import FalkorDB  # type: ignore[import-not-found]
+
+                db = FalkorDB(host=falkor_host, port=falkor_port)
+                resolved_falkor = FalkorDBCloneBridge(db.connection, sync_cypher=True)
+            except ImportError as exc:
+                raise RuntimeError(
+                    "MEMFORGE_FALKORDB_HOST is set but optional extra 'falkordb' is not installed. "
+                    "Install via: uv sync --extra falkordb"
+                ) from exc
+
+    eval_gate = CloneSandboxEvalGate(
+        registry=registry,
+        store=graph_store,
+        falkordb_bridge=resolved_falkor,
+        judge_client=active_judge,
+    )
+
+    app = FastAPI(
+        title="MemForge Ontology-RSI Sidecar",
+        version="0.1.0",
+        description="Domain-agnostic bi-temporal ontology graph, trace feedback & clone-sandbox eval gate",
+    )
+
+    @app.get("/health")
+    def health() -> dict[str, Any]:
+        return {
+            "status": "ok",
+            "backend": "falkordb" if resolved_falkor is not None else graph_store.backend_kind,
+            "falkordb_sync_cypher": bool(resolved_falkor.sync_cypher) if resolved_falkor is not None else False,
+            "falkordb_last_copy_ms": resolved_falkor.last_copy_ms if resolved_falkor is not None else None,
+            "embedding_enabled": active_embedder is not None,
+            "embedding_model": active_embedder.model if active_embedder is not None else None,
+            "rerank_enabled": active_reranker is not None,
+            "rerank_model": active_reranker.model if active_reranker is not None else None,
+            "judge_enabled": active_judge is not None,
+            "judge_model": active_judge.judge_model if active_judge is not None else None,
+            "domains": [p.domain_id for p in registry.list_packs()],
+        }
+
+    @app.get("/v1/domains")
+    def list_domains() -> dict[str, Any]:
+        return {
+            "domains": [
+                {
+                    "domain_id": p.domain_id,
+                    "name": p.name,
+                    "version": p.version,
+                    "entities": sorted(p.entity_classes.keys()),
+                    "relations": sorted(p.allowed_relations),
+                    "golden_cases_count": len(p.golden_cases),
+                    "golden_dataset_sha256": p.golden_dataset_sha256,
+                    "allow_cross_domain_read_from": sorted(p.allow_cross_domain_read_from),
+                }
+                for p in registry.list_packs()
+            ]
+        }
+
+    @app.post("/v1/domains/{domain_id}/entities")
+    def upsert_entities(domain_id: str, payload: EntityIngestRequest) -> dict[str, Any]:
+        try:
+            pack = registry.require(domain_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+        stored: list[dict[str, Any]] = []
+        for idx, raw in enumerate(payload.entities):
+            # Enforce write isolation: payload cannot spoof another domain_id
+            if "domain_id" in raw and raw["domain_id"] != domain_id:
+                raise HTTPException(
+                    status_code=403,
+                    detail=f"Cross-domain entity write forbidden at index {idx}: '{raw['domain_id']}' != '{domain_id}'",
+                )
+            entity_type = str(raw.get("entity_type", ""))
+            ent_cls = pack.entity_classes.get(entity_type)
+            if ent_cls is None:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"Entity type '{entity_type}' is not declared in domain '{domain_id}'",
+                )
+            try:
+                ent = ent_cls.model_validate({**raw, "domain_id": domain_id})
+            except ValidationError as exc:
+                raise HTTPException(status_code=422, detail=exc.errors()) from exc
+            saved = graph_store.upsert_entity(ent)
+            if resolved_falkor is not None:
+                resolved_falkor.sync_entity(domain_id, saved)
+            stored.append(saved.model_dump(mode="json"))
+
+        graph_store.save_snapshot()
+        return {"domain_id": domain_id, "upserted": len(stored), "entities": stored}
+
+    @app.post("/v1/domains/{domain_id}/edges")
+    def upsert_edges(domain_id: str, payload: EdgeIngestRequest) -> dict[str, Any]:
+        try:
+            pack = registry.require(domain_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+        stored: list[dict[str, Any]] = []
+        for idx, raw in enumerate(payload.edges):
+            if "domain_id" in raw and raw["domain_id"] != domain_id:
+                raise HTTPException(
+                    status_code=403,
+                    detail=f"Cross-domain edge write forbidden at index {idx}: '{raw['domain_id']}' != '{domain_id}'",
+                )
+            try:
+                edge = pack.edge_class.model_validate({**raw, "domain_id": domain_id})
+            except ValidationError as exc:
+                raise HTTPException(status_code=422, detail=exc.errors()) from exc
+
+            saved = graph_store.upsert_edge(
+                edge,
+                trace_id=payload.trace_id,
+                supersede_conflicting=payload.supersede_conflicting,
+            )
+            if resolved_falkor is not None:
+                resolved_falkor.sync_edge(domain_id, saved)
+            stored.append(saved.model_dump(mode="json"))
+
+        graph_store.save_snapshot()
+        return {"domain_id": domain_id, "upserted": len(stored), "edges": stored}
+
+    @app.post("/v1/domains/{domain_id}/query")
+    def query_multihop(domain_id: str, payload: MultiHopQueryRequest) -> dict[str, Any]:
+        try:
+            registry.require(domain_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+        for target in payload.include_cross_domain_from:
+            if not registry.can_read(requester_domain=domain_id, target_domain=target):
+                raise HTTPException(
+                    status_code=403,
+                    detail=f"Domain '{domain_id}' is not authorized to read domain '{target}'",
+                )
+
+        as_of = payload.as_of or utc_now()
+        res = graph_store.query_multihop(
+            domain_id=domain_id,
+            query_text=payload.query,
+            as_of=as_of,
+            business_time=payload.business_time,
+            max_hops=payload.max_hops,
+            top_k=payload.top_k,
+            relations=set(payload.relations) if payload.relations else None,
+            extra_readable_domains=tuple(payload.include_cross_domain_from),
+        )
+
+        return {
+            "domain_id": res.domain_id,
+            "as_of": res.as_of.isoformat(),
+            "business_time": res.business_time.isoformat(),
+            "retrieval_mode": res.retrieval_mode,
+            "reranked": res.reranked,
+            "edge_scores": res.edge_scores or {},
+            "matched_entities": [e.model_dump(mode="json") for e in res.matched_entities],
+            "visible_edges": [e.model_dump(mode="json") for e in res.visible_edges],
+            "paths": [asdict(p) for p in res.paths],
+            "used_node_ids": res.used_node_ids,
+            "used_edge_ids": res.used_edge_ids,
+        }
+
+    @app.post("/v1/feedback/trace")
+    def ingest_trace_feedback(payload: TraceFeedbackHttpPayload) -> dict[str, Any]:
+        if not registry.has(payload.domain_id):
+            raise HTTPException(status_code=403, detail=f"Unknown domain_id '{payload.domain_id}'")
+
+        result = feedback_processor.apply(
+            TraceFeedbackRequest(
+                domain_id=payload.domain_id,
+                trace_id=payload.trace_id,
+                jev_label=payload.jev_label,
+                feedback_text=payload.feedback_text,
+                hard_verified=payload.hard_verified,
+                reward_score=payload.reward_score,
+                feedback_source=payload.feedback_source,
+                used_edge_ids=tuple(payload.used_edge_ids),
+                invalidate_edge_ids=tuple(payload.invalidate_edge_ids),
+                event_ts=payload.event_ts,
+            )
+        )
+        graph_store.save_snapshot()
+        return asdict(result)
+
+    @app.post("/v1/eval/gate")
+    def run_eval_gate(payload: EvalGateHttpPayload) -> dict[str, Any]:
+        if not registry.has(payload.domain_id):
+            raise HTTPException(status_code=403, detail=f"Unknown domain_id '{payload.domain_id}'")
+
+        try:
+            report = eval_gate.run_gate(
+                EvalGateInput(
+                    domain_id=payload.domain_id,
+                    candidate_asset_id=payload.candidate_asset_id,
+                    candidate_prompt_patch=payload.candidate_prompt_patch,
+                    trigger_reason=payload.trigger_reason,
+                    candidate_edges=tuple(payload.candidate_edges),
+                    candidate_invalidations=tuple(
+                        CandidateInvalidationSpec(
+                            edge_uuid=inv.edge_uuid,
+                            invalid_at=inv.invalid_at,
+                            reason=inv.reason,
+                        )
+                        for inv in payload.candidate_invalidations
+                    ),
+                    eval_mode=payload.eval_mode,
+                    candidate_model=payload.candidate_model,
+                    baseline_model=payload.baseline_model,
+                    sample_limit=payload.sample_limit,
+                )
+            )
+        except ValidationError as exc:
+            raise HTTPException(status_code=422, detail=exc.errors()) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        return asdict(report)
+
+    return app
+
+
+def main() -> None:
+    import uvicorn
+
+    port = int(os.environ.get("MEMFORGE_ONTOLOGY_PORT", "8790"))
+    app = create_ontology_rsi_app()
+    uvicorn.run(app, host="127.0.0.1", port=port)
+
+
+if __name__ == "__main__":
+    main()

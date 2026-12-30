@@ -1,0 +1,40 @@
+# E-Commerce PII & Secret Redaction Extensions (merged on top of Kernel 45 base rules)
+version: "1.0"
+domain_id: ecommerce
+
+rules:
+  - id: cn_mobile_phone
+    description: 中国大陆 11 位手机号
+    pattern: '(?<!\d)(?:\+?86[- ]?)?1[3-9]\d{9}(?!\d)'
+    action: redact
+    replacement: "[REDACTED:cn_mobile]"
+
+  - id: cn_id_card
+    description: 中国大陆 18 位身份证号
+    pattern: '(?<!\d)[1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx](?!\d)'
+    action: redact
+    replacement: "[REDACTED:cn_id_card]"
+
+  - id: bank_card_number
+    description: 16-19 位银行卡号
+    pattern: '(?<!\d)(?:62|4|5[1-5])\d{14,17}(?!\d)'
+    action: redact
+    replacement: "[REDACTED:bank_card]"
+
+  - id: cn_invoice_tax_id
+    description: 纳税人识别号 / 统一社会信用代码（非公开企业审单场景可按配置脱敏）
+    pattern: '(?<![A-Z0-9])[0-9A-HJ-NPQRTUWXY]{2}\d{6}[0-9A-HJ-NPQRTUWXY]{10}(?![A-Z0-9])'
+    action: redact
+    replacement: "[REDACTED:tax_id]"
+
+  - id: payment_trade_token
+    description: 支付渠道交易凭证或商户密钥
+    pattern: '(?i)(?:alipay|wechatpay|pay_sign|mch_key)["''\s:=]+[A-Za-z0-9_\-]{16,}'
+    action: block
+    replacement: "[BLOCKED:payment_secret]"
+
+  - id: shipping_detail_address
+    description: 详细收货门牌号（区/县后接路/街/号/栋/室）
+    pattern: '(?:省|市|区|县)[^\s,，。]{2,20}(?:路|街|道|巷|村|小区)[^\s,，。]{1,20}(?:号|栋|单元|室)'
+    action: redact
+    replacement: "[REDACTED:shipping_address]"

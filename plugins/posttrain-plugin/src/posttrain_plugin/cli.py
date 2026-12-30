@@ -1,0 +1,222 @@
+"""`memforge-pt` CLI entrypoint for the decoupled Inner Flywheel post-training plugin."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from pathlib import Path
+from typing import Sequence
+
+from .eval_rollout import (
+    evaluate_fallback_circuit_breaker,
+    evaluate_promotion_gate,
+    rollout_model,
+    run_blind_eval,
+)
+from .ledger_reader import ClickHouseHttpLedgerReader, JsonlAtifLedgerReader, parse_ledger_ts
+from .pack_reader import PostTrainPackCatalog
+from .prepare import approve_run, load_manifest, prepare_and_freeze
+from .train import dispatch_training
+
+
+def _default_repo_root() -> Path:
+    env = os.environ.get("MEMFORGE_REPO_ROOT")
+    if env:
+        return Path(env).resolve()
+    for start in (Path.cwd().resolve(), Path(__file__).resolve()):
+        for parent in (start, *start.parents):
+            if (parent / "shared" / "contracts" / "domain_pack.schema.json").is_file():
+                return parent
+    return Path.cwd().resolve()
+
+
+def _default_artifacts_dir(repo_root: Path) -> Path:
+    env = os.environ.get("MEMFORGE_POSTTRAIN_DIR")
+    if env:
+        return Path(env).resolve()
+    return (repo_root / "data" / "posttrain").resolve()
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="memforge-pt",
+        description="MemForge decoupled Inner Flywheel post-training CLI (Prepare -> Approve -> Train -> Blind-Eval -> Rollout)",
+    )
+    parser.add_argument("--repo-root", type=Path, default=_default_repo_root())
+    parser.add_argument("--artifacts-dir", type=Path, default=None)
+
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    # 1. prepare
+    p_prep = sub.add_parser("prepare", help="Stage 1: Export as_of-safe samples & freeze SHA-256 manifest")
+    p_prep.add_argument("--domain", required=True)
+    p_prep.add_argument("--slot", required=True)
+    p_prep.add_argument("--since", required=True, help="UTC ISO-8601 lower bound timestamp")
+    p_prep.add_argument("--mode", choices=["sft_lora", "dpo", "grpo"], default=None)
+    p_prep.add_argument("--source-table", choices=["auto", "atif_trajectories", "decision_gate_logs"], default="auto")
+    p_prep.add_argument("--ledger-dir", type=Path, default=None)
+    p_prep.add_argument("--clickhouse-url", default=os.environ.get("MEMFORGE_CLICKHOUSE_URL", ""))
+    p_prep.add_argument("--run-id", default=None)
+
+    # 2. approve
+    p_app = sub.add_parser("approve", help="Stage 2: Native approval gate verifying frozen hashes")
+    p_app.add_argument("--run-id", required=True)
+    p_app.add_argument("--approver", required=True)
+    p_app.add_argument("--approval-ref", default="")
+    p_app.add_argument("--reject", action="store_true")
+    p_app.add_argument("--reason", default="")
+
+    # 3. train
+    p_tr = sub.add_parser("train", help="Stage 3: Submit approved frozen run to idle-GPU queue / DryRun")
+    p_tr.add_argument("--run-id", required=True)
+    p_tr.add_argument("--queue", default="idle-gpu")
+
+    # 4. blind-eval
+    p_ev = sub.add_parser("blind-eval", help="Stage 4: Run double-blind eval & per-case Diff via ontology-rsi")
+    p_ev.add_argument("--run-id", required=True)
+    p_ev.add_argument("--ontology-rsi-url", default=os.environ.get("MEMFORGE_ONTOLOGY_RSI_URL", "http://127.0.0.1:8790"))
+    p_ev.add_argument("--candidate-prompt-patch", default="")
+
+    # 5. rollout
+    p_ro = sub.add_parser("rollout", help="Stage 5: Canary/shadow/full/rollback against kernel/proxy")
+    p_ro.add_argument("--run-id", required=True)
+    p_ro.add_argument("--stage", required=True, choices=["shadow", "canary", "full", "rollback"])
+    p_ro.add_argument("--canary-percent", type=int, default=None)
+    p_ro.add_argument("--proxy-url", default=os.environ.get("MEMFORGE_PROXY_URL", "http://127.0.0.1:8787"))
+    p_ro.add_argument("--scenario-id", default=None)
+    p_ro.add_argument("--role-id", default=None)
+    p_ro.add_argument("--actor", default="memforge-pt-cli")
+    p_ro.add_argument("--reason", default="")
+
+    # 6. check-promotion
+    p_prom = sub.add_parser("check-promotion", help="Check Outer->Inner distillation promotion thresholds")
+    p_prom.add_argument("--domain", required=True)
+    p_prom.add_argument("--slot", required=True)
+    p_prom.add_argument("--daily-calls", type=int, required=True)
+    p_prom.add_argument("--stable-days", type=int, required=True)
+    p_prom.add_argument("--hard-accuracy", type=float, required=True)
+
+    # 7. check-fallback
+    p_fb = sub.add_parser("check-fallback", help="Check Inner->Outer regression/mutation circuit-breaker")
+    p_fb.add_argument("--domain", required=True)
+    p_fb.add_argument("--slot", required=True)
+    p_fb.add_argument("--negative-rate-delta", type=float, required=True)
+    p_fb.add_argument("--campaign-mutation-flagged", action="store_true")
+
+    # 8. status
+    p_st = sub.add_parser("status", help="Inspect current manifest status of a run")
+    p_st.add_argument("--run-id", required=True)
+
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    repo_root: Path = args.repo_root.resolve()
+    artifacts_dir: Path = (args.artifacts_dir or _default_artifacts_dir(repo_root)).resolve()
+    catalog = PostTrainPackCatalog.load_from_repo(repo_root)
+
+    if args.command == "prepare":
+        if args.clickhouse_url:
+            reader = ClickHouseHttpLedgerReader(
+                url=args.clickhouse_url,
+                database=os.environ.get("MEMFORGE_CLICKHOUSE_DATABASE", "memforge"),
+                username=os.environ.get("MEMFORGE_CLICKHOUSE_USER", "default"),
+                password=os.environ.get("MEMFORGE_CLICKHOUSE_PASSWORD", ""),
+            )
+        else:
+            ledger_dir = args.ledger_dir or (repo_root / "data" / "ledger")
+            reader = JsonlAtifLedgerReader(ledger_dir)
+
+        manifest = prepare_and_freeze(
+            catalog=catalog,
+            ledger_reader=reader,
+            artifacts_root=artifacts_dir,
+            domain_id=args.domain,
+            lora_slot_id=args.slot,
+            since=parse_ledger_ts(args.since),
+            training_mode=args.mode,
+            source_table=args.source_table,
+            run_id=args.run_id,
+        )
+        print(manifest.model_dump_json(indent=2))
+        return 0
+
+    if args.command == "approve":
+        manifest = approve_run(
+            run_dir=artifacts_dir / args.run_id,
+            approver=args.approver,
+            approval_ref=args.approval_ref,
+            decision="rejected" if args.reject else "approved",
+            reason=args.reason,
+        )
+        print(manifest.model_dump_json(indent=2))
+        return 0
+
+    if args.command == "train":
+        manifest = dispatch_training(
+            run_dir=artifacts_dir / args.run_id,
+            queue=args.queue,
+        )
+        print(manifest.model_dump_json(indent=2))
+        return 0
+
+    if args.command == "blind-eval":
+        manifest = run_blind_eval(
+            run_dir=artifacts_dir / args.run_id,
+            ontology_rsi_url=args.ontology_rsi_url,
+            candidate_prompt_patch=args.candidate_prompt_patch,
+        )
+        print(manifest.model_dump_json(indent=2))
+        return 0 if manifest.status == "eval_passed" else 2
+
+    if args.command == "rollout":
+        manifest = rollout_model(
+            run_dir=artifacts_dir / args.run_id,
+            stage=args.stage,
+            proxy_url=args.proxy_url,
+            canary_percent=args.canary_percent,
+            scenario_id=args.scenario_id,
+            role_id=args.role_id,
+            actor=args.actor,
+            reason=args.reason,
+        )
+        print(manifest.model_dump_json(indent=2))
+        return 0
+
+    if args.command == "check-promotion":
+        proposal = evaluate_promotion_gate(
+            catalog=catalog,
+            domain_id=args.domain,
+            lora_slot_id=args.slot,
+            daily_calls=args.daily_calls,
+            stable_days=args.stable_days,
+            hard_accuracy=args.hard_accuracy,
+        )
+        print(proposal.model_dump_json(indent=2))
+        return 0
+
+    if args.command == "check-fallback":
+        verdict = evaluate_fallback_circuit_breaker(
+            catalog=catalog,
+            domain_id=args.domain,
+            lora_slot_id=args.slot,
+            negative_rate_delta=args.negative_rate_delta,
+            campaign_mutation_flagged=args.campaign_mutation_flagged,
+        )
+        print(verdict.model_dump_json(indent=2))
+        return 0
+
+    if args.command == "status":
+        manifest = load_manifest(artifacts_dir / args.run_id)
+        print(json.dumps(manifest.model_dump(mode="json"), indent=2, ensure_ascii=False))
+        return 0
+
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

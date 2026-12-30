@@ -1,0 +1,51 @@
+import type {
+  AtifLedgerTable,
+  AtifTrajectoryRow,
+  CasAssetVersionRow,
+  DecisionGateLogRow,
+  ExternalRewardEventRow,
+} from "@memforge/contracts";
+
+export interface LedgerRowByTable {
+  readonly atif_trajectories: AtifTrajectoryRow;
+  readonly decision_gate_logs: DecisionGateLogRow;
+  readonly external_reward_events: ExternalRewardEventRow;
+  readonly cas_asset_versions: CasAssetVersionRow;
+}
+
+export interface LedgerSinkStats {
+  readonly kind: "clickhouse" | "jsonl" | "memory";
+  readonly queuedRows: number;
+  readonly flushedRows: number;
+  readonly droppedRows: number;
+  readonly failedFlushes: number;
+}
+
+export interface LedgerSink {
+  readonly kind: "clickhouse" | "jsonl" | "memory";
+  ensureSchema?(ddlSql: string): Promise<void>;
+  enqueue<T extends AtifLedgerTable>(table: T, row: LedgerRowByTable[T]): void;
+  flush(): Promise<void>;
+  close(): Promise<void>;
+  stats(): LedgerSinkStats;
+}
+
+export type LedgerSinkConfig =
+  | {
+      readonly kind: "clickhouse";
+      readonly url: string;
+      readonly database: string;
+      readonly username?: string;
+      readonly password?: string;
+      readonly flushIntervalMs?: number;
+      readonly flushThreshold?: number;
+      readonly maxBufferPerTable?: number;
+      readonly requestTimeoutMs?: number;
+    }
+  | {
+      readonly kind: "jsonl";
+      readonly directory: string;
+    }
+  | {
+      readonly kind: "memory";
+    };

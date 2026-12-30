@@ -1,0 +1,950 @@
+/**
+ * MemForge MemoryPanel HTML/CSS/JS console (embedded zero-build native web app).
+ *
+ * Crafted per `gemini-frontend-design` & `modern-web-guidance`:
+ * - Adaptive `color-scheme: light dark` with `light-dark()` tokens + `@media` fallback
+ * - Opens directly into the operational workspace (no marketing hero, no eyebrow kickers,
+ *   no decorative chips/badges, no nested card cages, sentence-case UI labels)
+ * - Native `<dialog>` confirmation modal with `overscroll-behavior: contain` and `closedby="any"` fallback
+ * - Accessible sticky-header responsive `<table>` with `@container` stacked layout
+ */
+
+export function renderMemoryPanelHtml(): string {
+  return `<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>MemForge Control Panel</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+
+      --bg-light: #f8f9fa;
+      --bg-dark: #0e1116;
+      --surface-light: #ffffff;
+      --surface-dark: #151a22;
+      --surface-subtle-light: #f1f3f5;
+      --surface-subtle-dark: #1c222d;
+      --border-light: #dde2e8;
+      --border-dark: #28303d;
+      --text-light: #111827;
+      --text-dark: #edf1f7;
+      --muted-light: #526071;
+      --muted-dark: #94a3b8;
+      --accent-light: #1453b8;
+      --accent-dark: #6ba6ff;
+      --accent-ink-light: #ffffff;
+      --accent-ink-dark: #081326;
+      --ok-light: #126b3f;
+      --ok-dark: #4ade80;
+      --warn-light: #9a5b00;
+      --warn-dark: #fbbf24;
+      --danger-light: #b42318;
+      --danger-dark: #f87171;
+
+      --bg: var(--bg-light);
+      --surface: var(--surface-light);
+      --surface-subtle: var(--surface-subtle-light);
+      --border: var(--border-light);
+      --text: var(--text-light);
+      --muted: var(--muted-light);
+      --accent: var(--accent-light);
+      --accent-ink: var(--accent-ink-light);
+      --ok: var(--ok-light);
+      --warn: var(--warn-light);
+      --danger: var(--danger-light);
+
+      --text-heading: 1.125rem;
+      --text-body: 0.9375rem;
+      --text-sm: 0.8125rem;
+      --radius: 6px;
+      --ease: cubic-bezier(0.22, 1, 0.36, 1);
+
+      accent-color: var(--accent);
+      scrollbar-color: var(--border) var(--bg);
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: var(--bg-dark);
+        --surface: var(--surface-dark);
+        --surface-subtle: var(--surface-subtle-dark);
+        --border: var(--border-dark);
+        --text: var(--text-dark);
+        --muted: var(--muted-dark);
+        --accent: var(--accent-dark);
+        --accent-ink: var(--accent-ink-dark);
+        --ok: var(--ok-dark);
+        --warn: var(--warn-dark);
+        --danger: var(--danger-dark);
+      }
+    }
+
+    @supports (color: light-dark(white, black)) {
+      :root {
+        --bg: light-dark(var(--bg-light), var(--bg-dark));
+        --surface: light-dark(var(--surface-light), var(--surface-dark));
+        --surface-subtle: light-dark(var(--surface-subtle-light), var(--surface-subtle-dark));
+        --border: light-dark(var(--border-light), var(--border-dark));
+        --text: light-dark(var(--text-light), var(--text-dark));
+        --muted: light-dark(var(--muted-light), var(--muted-dark));
+        --accent: light-dark(var(--accent-light), var(--accent-dark));
+        --accent-ink: light-dark(var(--accent-ink-light), var(--accent-ink-dark));
+        --ok: light-dark(var(--ok-light), var(--ok-dark));
+        --warn: light-dark(var(--warn-light), var(--warn-dark));
+        --danger: light-dark(var(--danger-light), var(--danger-dark));
+      }
+    }
+
+    *, *::before, *::after { box-sizing: border-box; }
+
+    body {
+      margin: 0;
+      font-family: "Inter", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", system-ui, -apple-system, sans-serif;
+      font-size: var(--text-body);
+      line-height: 1.5;
+      color: var(--text);
+      background: var(--bg);
+      font-variant-numeric: tabular-nums;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 20;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 1.5rem;
+      padding: 0.75rem clamp(1rem, 3vw, 2.25rem);
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+    }
+
+    .brand {
+      display: flex;
+      align-items: baseline;
+      gap: 0.75rem;
+      white-space: nowrap;
+    }
+
+    .brand-title {
+      margin: 0;
+      font-size: 1.25rem;
+      font-weight: 700;
+      letter-spacing: -0.025em;
+    }
+
+    .tabs {
+      display: flex;
+      align-items: center;
+      gap: 0.25rem;
+      overflow-x: auto;
+    }
+
+    .tab-btn {
+      appearance: none;
+      border: 0;
+      background: transparent;
+      color: var(--muted);
+      font: inherit;
+      font-size: var(--text-sm);
+      font-weight: 500;
+      padding: 0.45rem 0.85rem;
+      border-radius: var(--radius);
+      cursor: pointer;
+      white-space: nowrap;
+      transition: background-color 160ms var(--ease), color 160ms var(--ease);
+    }
+
+    .tab-btn:hover { color: var(--text); background: var(--surface-subtle); }
+    .tab-btn[aria-selected="true"] {
+      color: var(--text);
+      background: var(--surface-subtle);
+      font-weight: 600;
+    }
+
+    .controls {
+      display: flex;
+      align-items: center;
+      gap: 0.65rem;
+    }
+
+    select, input[type="text"] {
+      font: inherit;
+      font-size: var(--text-sm);
+      color: var(--text);
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 0.38rem 0.65rem;
+    }
+
+    .btn {
+      appearance: none;
+      font: inherit;
+      font-size: var(--text-sm);
+      font-weight: 500;
+      padding: 0.4rem 0.8rem;
+      border-radius: var(--radius);
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      cursor: pointer;
+      transition: background-color 160ms var(--ease), border-color 160ms var(--ease), opacity 160ms var(--ease);
+    }
+
+    .btn:hover { background: var(--surface-subtle); }
+    .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+    .btn-primary { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
+    .btn-primary:hover { opacity: 0.9; background: var(--accent); }
+    .btn-danger { color: var(--danger); border-color: var(--danger); }
+
+    main {
+      max-width: 1320px;
+      margin: 0 auto;
+      padding: 1.5rem clamp(1rem, 3vw, 2.25rem) 3rem;
+    }
+
+    .metrics-strip {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+      gap: 1px;
+      background: var(--border);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      overflow: hidden;
+      margin-bottom: 1.75rem;
+    }
+
+    .metric-cell {
+      background: var(--surface);
+      padding: 1rem 1.15rem;
+    }
+
+    .metric-label {
+      font-size: var(--text-sm);
+      color: var(--muted);
+    }
+
+    .metric-value {
+      font-size: 1.5rem;
+      font-weight: 600;
+      letter-spacing: -0.02em;
+      margin-top: 0.2rem;
+    }
+
+    section.panel-view { display: none; }
+    section.panel-view.active { display: block; }
+
+    .section-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 1rem;
+      margin: 0 0 0.85rem;
+    }
+
+    h2 {
+      margin: 0;
+      font-size: var(--text-heading);
+      font-weight: 600;
+      letter-spacing: -0.015em;
+    }
+
+    .split-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));
+      gap: 1.5rem;
+      margin-top: 1.5rem;
+    }
+
+    .table-wrapper {
+      overflow: auto;
+      max-inline-size: 100%;
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      background: var(--surface);
+      container-type: inline-size;
+    }
+
+    table {
+      width: 100%;
+      border-collapse: separate;
+      border-spacing: 0;
+      font-size: var(--text-sm);
+      text-align: left;
+    }
+
+    caption {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      overflow: hidden;
+      clip-path: inset(50%);
+    }
+
+    thead {
+      position: sticky;
+      inset-block-start: 0;
+      z-index: 1;
+      background: var(--surface-subtle);
+    }
+
+    th, td {
+      padding: 0.65rem 0.9rem;
+      border-bottom: 1px solid var(--border);
+      vertical-align: top;
+    }
+
+    thead th {
+      font-weight: 600;
+      color: var(--muted);
+      white-space: nowrap;
+    }
+
+    tbody tr:last-child th,
+    tbody tr:last-child td { border-bottom: 0; }
+
+    tbody th {
+      font-weight: 600;
+      color: var(--text);
+      background: var(--surface);
+    }
+
+    .mono {
+      font-family: ui-monospace, "Cascadia Code", Consolas, monospace;
+      font-size: 0.8125rem;
+    }
+
+    .state-ok { color: var(--ok); font-weight: 600; }
+    .state-warn { color: var(--warn); font-weight: 600; }
+    .state-danger { color: var(--danger); font-weight: 600; }
+    .muted { color: var(--muted); }
+
+    .inline-actions {
+      display: flex;
+      gap: 0.45rem;
+      flex-wrap: wrap;
+    }
+
+    .toast {
+      position: fixed;
+      inset-block-end: 1.25rem;
+      inset-inline-end: 1.25rem;
+      background: var(--text);
+      color: var(--surface);
+      padding: 0.6rem 1rem;
+      border-radius: var(--radius);
+      font-size: var(--text-sm);
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 180ms var(--ease);
+    }
+
+    .toast.visible { opacity: 1; }
+
+    dialog {
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      background: var(--surface);
+      color: var(--text);
+      padding: 1.25rem 1.4rem;
+      max-width: 460px;
+      width: calc(100% - 2rem);
+    }
+
+    dialog:modal { overscroll-behavior: contain; }
+    dialog::backdrop {
+      background: rgba(0, 0, 0, 0.45);
+      overflow: hidden;
+      overscroll-behavior: contain;
+    }
+
+    dialog h1 {
+      margin: 0 0 0.75rem;
+      font-size: var(--text-heading);
+      font-weight: 600;
+    }
+
+    .dialog-fields {
+      display: grid;
+      gap: 0.65rem;
+      margin: 0.9rem 0 1.2rem;
+    }
+
+    .dialog-fields label {
+      display: grid;
+      gap: 0.3rem;
+      font-size: var(--text-sm);
+      color: var(--muted);
+    }
+
+    .dialog-actions {
+      display: flex;
+      justify-content: flex-end;
+      gap: 0.5rem;
+    }
+
+    pre.tool-output {
+      margin: 0.75rem 0 0;
+      padding: 0.9rem;
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      background: var(--surface);
+      font-size: var(--text-sm);
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+      overflow: auto;
+      max-height: 360px;
+    }
+
+    .tool-runner {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.5rem;
+      margin-bottom: 0.85rem;
+    }
+
+    @media (max-width: 820px) {
+      .topbar {
+        flex-wrap: wrap;
+        gap: 0.6rem;
+      }
+      .controls {
+        flex-shrink: 0;
+      }
+      .tabs {
+        order: 3;
+        flex: 1 0 100%;
+        padding-top: 0.45rem;
+        border-top: 1px solid var(--border);
+      }
+    }
+
+    @container (width < 600px) {
+      table, thead, tbody, tr, th, td { display: block; }
+      thead { display: none; }
+      tr { border-bottom: 1px solid var(--border); padding: 0.65rem 0; }
+      th, td { border-bottom: 0; padding: 0.3rem 0.9rem; }
+      td::before {
+        content: attr(data-label);
+        display: block;
+        color: var(--muted);
+        font-size: 0.75rem;
+        font-weight: 500;
+        margin-bottom: 0.1rem;
+      }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after { transition-duration: 0.01ms !important; }
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <h1 class="brand-title">MemForge</h1>
+    </div>
+    <nav class="tabs" role="tablist" aria-label="Control sections">
+      <button class="tab-btn" role="tab" aria-selected="true" data-tab="domains">Domain Packs</button>
+      <button class="tab-btn" role="tab" aria-selected="false" data-tab="cas">CAS &amp; Outer RSI</button>
+      <button class="tab-btn" role="tab" aria-selected="false" data-tab="posttrain">PostTrain Approval</button>
+      <button class="tab-btn" role="tab" aria-selected="false" data-tab="knowledge">Memory &amp; Tools</button>
+    </nav>
+    <div class="controls">
+      <select id="domain-filter" aria-label="Filter by domain">
+        <option value="">All domains</option>
+      </select>
+      <button type="button" class="btn" id="refresh-btn">Refresh</button>
+    </div>
+  </header>
+
+  <main>
+    <div class="metrics-strip" id="metrics-strip"></div>
+
+    <section class="panel-view active" id="view-domains">
+      <div class="section-head"><h2>Domain Packs &amp; Isolation ACL</h2></div>
+      <div tabindex="0" role="region" aria-labelledby="cap-domains" class="table-wrapper">
+        <table>
+          <caption id="cap-domains">Registered domain packs</caption>
+          <thead>
+            <tr>
+              <th>Domain</th>
+              <th>Version</th>
+              <th>Visibility</th>
+              <th>Cross-domain read</th>
+              <th>PII rules</th>
+              <th>Roles &amp; budget</th>
+              <th>LoRA slots</th>
+            </tr>
+          </thead>
+          <tbody id="domains-tbody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="panel-view" id="view-cas">
+      <div class="section-head">
+        <h2>CAS Asset Versions &amp; 1-Second Rollback</h2>
+        <button type="button" class="btn btn-primary" id="trigger-refine-btn">Run /refine</button>
+      </div>
+      <div tabindex="0" role="region" aria-labelledby="cap-cas" class="table-wrapper">
+        <table>
+          <caption id="cap-cas">CAS tracked assets</caption>
+          <thead>
+            <tr>
+              <th>Asset</th>
+              <th>Domain</th>
+              <th>Type</th>
+              <th>Active</th>
+              <th>Latest SHA-256</th>
+              <th>Flywheel</th>
+              <th>Action</th>
+            </tr>
+          </thead>
+          <tbody id="cas-tbody"></tbody>
+        </table>
+      </div>
+
+      <div class="section-head" style="margin-top:1.75rem"><h2>Active LoRA Canary Routes</h2></div>
+      <div tabindex="0" role="region" aria-labelledby="cap-routes" class="table-wrapper">
+        <table>
+          <caption id="cap-routes">Active LoRA routes</caption>
+          <thead>
+            <tr>
+              <th>Slot</th>
+              <th>Domain</th>
+              <th>Stage</th>
+              <th>Canary %</th>
+              <th>Target model</th>
+              <th>Action</th>
+            </tr>
+          </thead>
+          <tbody id="routes-tbody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="panel-view" id="view-posttrain">
+      <div class="section-head"><h2>Frozen Prepare Runs &amp; Native Approval</h2></div>
+      <div tabindex="0" role="region" aria-labelledby="cap-pt" class="table-wrapper">
+        <table>
+          <caption id="cap-pt">Inner flywheel post-training runs</caption>
+          <thead>
+            <tr>
+              <th>Run ID</th>
+              <th>Domain / Slot</th>
+              <th>Mode</th>
+              <th>Samples</th>
+              <th>Dataset SHA-256</th>
+              <th>Blind eval</th>
+              <th>Status</th>
+              <th>Action</th>
+            </tr>
+          </thead>
+          <tbody id="posttrain-tbody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="panel-view" id="view-knowledge">
+      <div class="section-head"><h2>L0-L3 Memory Layers &amp; /v3/tools Explorer</h2></div>
+      <div class="tool-runner">
+        <select id="tool-domain" aria-label="Tool domain"></select>
+        <select id="tool-role" aria-label="Tool role"></select>
+        <select id="tool-id" aria-label="Tool id"></select>
+        <input type="text" id="tool-query" placeholder="Query or symbol" style="min-width:220px">
+        <button type="button" class="btn btn-primary" id="tool-run-btn">Run tool</button>
+      </div>
+      <pre class="tool-output mono" id="tool-output">Select a domain, role, and tool to query.</pre>
+    </section>
+  </main>
+
+  <dialog id="confirm-dialog" closedby="any" aria-labelledby="confirm-title">
+    <h1 id="confirm-title">Confirm action</h1>
+    <p id="confirm-desc" class="muted" style="margin:0"></p>
+    <form method="dialog" id="confirm-form">
+      <div class="dialog-fields" id="dialog-fields"></div>
+      <div class="dialog-actions">
+        <button type="submit" value="cancel" class="btn" autofocus>Cancel</button>
+        <button type="submit" value="confirm" class="btn btn-primary" id="confirm-submit">Confirm</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="diff-dialog" closedby="any" aria-labelledby="diff-title" style="max-width:780px">
+    <h1 id="diff-title">Blind evaluation case diff</h1>
+    <p id="diff-meta" class="muted" style="margin:0 0 0.85rem"></p>
+    <div tabindex="0" role="region" aria-labelledby="diff-title" class="table-wrapper" style="max-height:55vh">
+      <table>
+        <thead>
+          <tr>
+            <th>Case</th>
+            <th>Scenario</th>
+            <th>Category</th>
+            <th>Baseline</th>
+            <th>Candidate</th>
+            <th>Diff</th>
+            <th>Notes</th>
+          </tr>
+        </thead>
+        <tbody id="diff-tbody"></tbody>
+      </table>
+    </div>
+    <form method="dialog" style="margin-top:1rem">
+      <div class="dialog-actions">
+        <button type="submit" value="close" class="btn" autofocus>Close</button>
+      </div>
+    </form>
+  </dialog>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+  <script type="module">
+    let state = null;
+    let pendingAction = null;
+
+    const $ = (id) => document.getElementById(id);
+    const toastEl = $("toast");
+    const dialog = $("confirm-dialog");
+    const diffDialog = $("diff-dialog");
+
+    function showToast(msg) {
+      toastEl.textContent = msg;
+      toastEl.classList.add("visible");
+      setTimeout(() => toastEl.classList.remove("visible"), 2800);
+    }
+
+    function esc(s) {
+      return String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+    }
+
+    // Progressive light-dismiss fallback when closedby is unsupported
+    if (!("closedBy" in HTMLDialogElement.prototype)) {
+      const outside = (e) => {
+        const r = dialog.getBoundingClientRect();
+        return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+      };
+      let downOutside = false;
+      dialog.addEventListener("pointerdown", (e) => { downOutside = outside(e); });
+      dialog.addEventListener("pointerup", (e) => { if (downOutside && outside(e)) dialog.close(); });
+    }
+
+    dialog.addEventListener("close", async () => {
+      const val = dialog.returnValue;
+      dialog.returnValue = "";
+      if (val === "confirm" && pendingAction) {
+        const fn = pendingAction;
+        pendingAction = null;
+        await fn();
+      } else {
+        pendingAction = null;
+      }
+    });
+
+    function openConfirm({ title, desc, fields = [], confirmLabel = "Confirm", danger = false, onConfirm }) {
+      $("confirm-title").textContent = title;
+      $("confirm-desc").textContent = desc;
+      const box = $("dialog-fields");
+      box.innerHTML = fields.map((f) =>
+        '<label>' + esc(f.label) + '<input type="text" id="fld-' + esc(f.id) + '" value="' + esc(f.value || "") + '" placeholder="' + esc(f.placeholder || "") + '"></label>'
+      ).join("");
+      const sub = $("confirm-submit");
+      sub.textContent = confirmLabel;
+      sub.className = danger ? "btn btn-danger" : "btn btn-primary";
+      pendingAction = onConfirm;
+      dialog.showModal();
+    }
+
+    // Tab navigation
+    for (const btn of document.querySelectorAll(".tab-btn")) {
+      btn.addEventListener("click", () => {
+        for (const b of document.querySelectorAll(".tab-btn")) b.setAttribute("aria-selected", String(b === btn));
+        for (const v of document.querySelectorAll(".panel-view")) v.classList.remove("active");
+        $("view-" + btn.dataset.tab).classList.add("active");
+      });
+    }
+
+    async function loadOverview() {
+      const resp = await fetch("/api/panel/overview");
+      state = await resp.json();
+      syncDomainSelectors();
+      renderAll();
+    }
+
+    function syncDomainSelectors() {
+      const filter = $("domain-filter");
+      const current = filter.value;
+      filter.innerHTML = '<option value="">All domains</option>' +
+        state.domains.map((d) => '<option value="' + esc(d.domain_id) + '">' + esc(d.domain_id) + '</option>').join("");
+      filter.value = current;
+
+      const tDom = $("tool-domain");
+      const prevTDom = tDom.value;
+      tDom.innerHTML = state.domains.map((d) => '<option value="' + esc(d.domain_id) + '">' + esc(d.domain_id) + '</option>').join("");
+      if (prevTDom && state.domains.some((d) => d.domain_id === prevTDom)) tDom.value = prevTDom;
+      syncToolRoles();
+    }
+
+    function syncToolRoles() {
+      const domId = $("tool-domain").value;
+      const dom = state.domains.find((d) => d.domain_id === domId);
+      const roleSel = $("tool-role");
+      if (!dom) return;
+      roleSel.innerHTML = dom.loadouts.map((l) => '<option value="' + esc(l.role_id) + '">' + esc(l.role_id) + '</option>').join("");
+      syncRoleTools();
+    }
+
+    async function syncRoleTools() {
+      const domId = $("tool-domain").value;
+      const roleId = $("tool-role").value;
+      if (!domId || !roleId) return;
+      const resp = await fetch("/v3/tools/list", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ domain_id: domId, role_id: roleId }),
+      });
+      if (!resp.ok) return;
+      const data = await resp.json();
+      $("tool-id").innerHTML = (data.tools || []).map((t) =>
+        '<option value="' + esc(t.tool_id) + '">' + esc(t.tool_id) + ' (' + esc(t.engine) + ')</option>'
+      ).join("");
+    }
+
+    function renderAll() {
+      const filterDom = $("domain-filter").value;
+      const domains = filterDom ? state.domains.filter((d) => d.domain_id === filterDom) : state.domains;
+      const tracks = filterDom ? state.cas_tracks.filter((t) => t.domainId === filterDom) : state.cas_tracks;
+      const routes = filterDom ? state.lora_routes.filter((r) => r.domainId === filterDom) : state.lora_routes;
+      const runs = filterDom ? state.posttrain_runs.filter((r) => r.domain_id === filterDom) : state.posttrain_runs;
+
+      const memTotal = Object.values(state.memory_layers).reduce((a, b) => a + b, 0);
+      $("metrics-strip").innerHTML = [
+        ["Domain Packs", domains.length],
+        ["Ledger Rows", state.ledger.flushedRows + state.ledger.queuedRows],
+        ["CAS Tracks", tracks.length],
+        ["L0-L3 Memories", memTotal],
+        ["PostTrain Runs", runs.length],
+      ].map(([label, val]) =>
+        '<div class="metric-cell"><div class="metric-label">' + esc(label) + '</div><div class="metric-value">' + esc(val) + '</div></div>'
+      ).join("");
+
+      $("domains-tbody").innerHTML = domains.map((d) =>
+        '<tr>' +
+          '<th>' + esc(d.domain_id) + '<div class="muted" style="font-weight:400">' + esc(d.name) + '</div></th>' +
+          '<td data-label="Version" class="mono">' + esc(d.version) + '</td>' +
+          '<td data-label="Visibility">' + esc(d.isolation.default_visibility) + '</td>' +
+          '<td data-label="Cross-domain read" class="mono">' + esc(d.isolation.allow_cross_domain_read_from.join(", ") || "none") + '</td>' +
+          '<td data-label="PII rules">' + esc(d.pii_rules_count.base + "+" + d.pii_rules_count.domain) + '</td>' +
+          '<td data-label="Roles">' + d.loadouts.map((l) => esc(l.role_id + " (" + l.token_budget + ")")).join("<br>") + '</td>' +
+          '<td data-label="LoRA slots" class="mono">' + d.lora_slots.map((s) => esc(s.slot_id)).join("<br>") + '</td>' +
+        '</tr>'
+      ).join("");
+
+      $("cas-tbody").innerHTML = tracks.length === 0
+        ? '<tr><td colspan="7" class="muted">No CAS asset versions recorded yet.</td></tr>'
+        : tracks.map((t) => {
+            const latest = t.versions[t.versions.length - 1];
+            return '<tr>' +
+              '<th class="mono">' + esc(t.assetId) + '</th>' +
+              '<td data-label="Domain">' + esc(t.domainId) + '</td>' +
+              '<td data-label="Type" class="mono">' + esc(t.assetType) + '</td>' +
+              '<td data-label="Active">' + (t.activeVersion ? "v" + t.activeVersion : "none") + '</td>' +
+              '<td data-label="SHA-256" class="mono">' + esc((latest?.contentSha256 || "").slice(0, 14)) + '</td>' +
+              '<td data-label="Flywheel">' + esc(latest?.flywheelSource || "") + '</td>' +
+              '<td data-label="Action"><button class="btn btn-danger" ' + (t.canRollback ? "" : "disabled") +
+                ' data-rb-domain="' + esc(t.domainId) + '" data-rb-type="' + esc(t.assetType) + '" data-rb-id="' + esc(t.assetId) + '">Rollback</button></td>' +
+            '</tr>';
+          }).join("");
+
+      $("routes-tbody").innerHTML = routes.length === 0
+        ? '<tr><td colspan="6" class="muted">No active LoRA canary routes configured.</td></tr>'
+        : routes.map((r) =>
+            '<tr>' +
+              '<th class="mono">' + esc(r.slotId) + '</th>' +
+              '<td data-label="Domain">' + esc(r.domainId) + '</td>' +
+              '<td data-label="Stage">' + esc(r.stage) + '</td>' +
+              '<td data-label="Canary %">' + esc(r.canaryPercent) + '%</td>' +
+              '<td data-label="Target model" class="mono">' + esc(r.targetModel) + '</td>' +
+              '<td data-label="Action"><button class="btn btn-danger" data-route-off-domain="' + esc(r.domainId) + '" data-route-off-slot="' + esc(r.slotId) + '">Drop to 0%</button></td>' +
+            '</tr>'
+          ).join("");
+
+      $("posttrain-tbody").innerHTML = runs.length === 0
+        ? '<tr><td colspan="8" class="muted">No frozen post-training runs found in data/posttrain/.</td></tr>'
+        : runs.map((r) => {
+            const evalTxt = r.blind_eval
+              ? '<span class="' + (r.blind_eval.passed ? "state-ok" : "state-danger") + '">' +
+                (r.blind_eval.pass_rate * 100).toFixed(1) + '% (+' + r.blind_eval.improved_count + '/-' + r.blind_eval.regressed_count + ')</span>'
+              : '<span class="muted">pending</span>';
+            const statusCls = r.status === "eval_passed" || r.status === "approved" || r.status === "full"
+              ? "state-ok" : (r.status === "rejected" || r.status === "eval_failed" ? "state-danger" : "state-warn");
+            const canApprove = r.status === "pending_approval";
+            const hasDiff = Array.isArray(r.case_diffs) && r.case_diffs.length > 0;
+            return '<tr>' +
+              '<th class="mono">' + esc(r.run_id) + '</th>' +
+              '<td data-label="Slot">' + esc(r.domain_id + " / " + r.lora_slot_id) + '</td>' +
+              '<td data-label="Mode" class="mono">' + esc(r.training_mode) + '</td>' +
+              '<td data-label="Samples">' + esc(r.total_samples + " (+" + r.positive_samples + "/-" + r.negative_samples + ")") + '</td>' +
+              '<td data-label="SHA-256" class="mono">' + esc(r.dataset_sha256.slice(0, 14)) + '</td>' +
+              '<td data-label="Blind eval">' + evalTxt + '</td>' +
+              '<td data-label="Status"><span class="' + statusCls + '">' + esc(r.status) + '</span></td>' +
+              '<td data-label="Action"><div class="inline-actions">' +
+                (hasDiff ? '<button class="btn" data-diff-run="' + esc(r.run_id) + '">Diff</button>' : "") +
+                '<button class="btn btn-primary" ' + (canApprove ? "" : "disabled") + ' data-approve-run="' + esc(r.run_id) + '">Approve</button>' +
+                '<button class="btn btn-danger" ' + (canApprove ? "" : "disabled") + ' data-reject-run="' + esc(r.run_id) + '">Reject</button>' +
+              '</div></td>' +
+            '</tr>';
+          }).join("");
+    }
+
+    document.addEventListener("click", (e) => {
+      const btn = e.target.closest("button");
+      if (!btn) return;
+      if (btn.dataset.rbId) {
+        const { rbDomain, rbType, rbId } = btn.dataset;
+        openConfirm({
+          title: "Roll back CAS asset",
+          desc: "Restore previous active version for " + rbDomain + "/" + rbId + ".",
+          fields: [{ id: "reason", label: "Reason", value: "panel 1-click rollback" }],
+          confirmLabel: "Rollback now",
+          danger: true,
+          onConfirm: async () => {
+            const reason = $("fld-reason").value;
+            const r = await fetch("/v1/domains/" + encodeURIComponent(rbDomain) + "/assets/" + encodeURIComponent(rbType) + "/" + encodeURIComponent(rbId) + "/rollback", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ actor: "panel-operator", reason }),
+            });
+            showToast(r.ok ? "Rolled back " + rbId : "Rollback failed");
+            await loadOverview();
+          },
+        });
+      } else if (btn.dataset.routeOffSlot) {
+        const { routeOffDomain, routeOffSlot } = btn.dataset;
+        openConfirm({
+          title: "Drop LoRA route to 0%",
+          desc: "Route traffic for " + routeOffDomain + "/" + routeOffSlot + " back to base model immediately.",
+          confirmLabel: "Drop to 0%",
+          danger: true,
+          onConfirm: async () => {
+            const r = await fetch("/v1/domains/" + encodeURIComponent(routeOffDomain) + "/routes/lora", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ slot_id: routeOffSlot, stage: "off", actor: "panel-operator", reason: "panel emergency fallback" }),
+            });
+            showToast(r.ok ? "Route dropped to 0%" : "Failed to drop route");
+            await loadOverview();
+          },
+        });
+      } else if (btn.dataset.diffRun) {
+        const run = state.posttrain_runs.find((r) => r.run_id === btn.dataset.diffRun);
+        if (!run) return;
+        $("diff-title").textContent = "Blind eval diff: " + run.run_id;
+        $("diff-meta").textContent = run.blind_eval ? run.blind_eval.summary : "";
+        $("diff-tbody").innerHTML = (run.case_diffs || []).map((c) => {
+          const diffCls = c.diff_status === "improved" ? "state-ok" : (c.diff_status === "regressed" ? "state-danger" : "muted");
+          return '<tr>' +
+            '<th class="mono">' + esc(c.case_id) + '</th>' +
+            '<td data-label="Scenario">' + esc(c.scenario) + '</td>' +
+            '<td data-label="Category">' + esc(c.category) + '</td>' +
+            '<td data-label="Baseline">' + (c.baseline_passed ? "PASS" : "FAIL") + '</td>' +
+            '<td data-label="Candidate">' + (c.candidate_passed ? "PASS" : "FAIL") + '</td>' +
+            '<td data-label="Diff"><span class="' + diffCls + '">' + esc(c.diff_status) + '</span></td>' +
+            '<td data-label="Notes">' + esc(c.notes || "") + '</td>' +
+          '</tr>';
+        }).join("");
+        diffDialog.showModal();
+      } else if (btn.id === "trigger-refine-btn") {
+        const defaultDom = $("domain-filter").value || (state.domains[0] && state.domains[0].domain_id) || "";
+        openConfirm({
+          title: "Trigger Outer Flywheel /refine",
+          desc: "Runs 0.8B JEV gate, delta mental page refresh, and clone-sandbox eval gate before CAS promotion.",
+          fields: [
+            { id: "domain", label: "Domain ID", value: defaultDom },
+            { id: "page", label: "Page ID", value: defaultDom + "-l3-rules" },
+            { id: "evidence", label: "Verified evidence summary", placeholder: "Describe verified rule update" },
+            { id: "rule", label: "Delta rule item to append", placeholder: "New durable rule line" },
+          ],
+          confirmLabel: "Run /refine",
+          onConfirm: async () => {
+            const dom = $("fld-domain").value.trim();
+            const r = await fetch("/v1/domains/" + encodeURIComponent(dom) + "/refine", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                page_id: $("fld-page").value.trim(),
+                trigger_reason: "manual_refine",
+                is_manual_refine: true,
+                hard_verified: true,
+                evidence_summary: $("fld-evidence").value.trim(),
+                refresh_mode: "delta",
+                delta_ops: [{ kind: "append_item", sectionId: "rules", item: $("fld-rule").value.trim() }],
+              }),
+            });
+            const body = await r.json();
+            showToast(r.ok ? "Refine outcome: " + body.outcome : "Refine error: " + (body.message || r.status));
+            await loadOverview();
+          },
+        });
+      } else if (btn.dataset.approveRun || btn.dataset.rejectRun) {
+        const runId = btn.dataset.approveRun || btn.dataset.rejectRun;
+        const decision = btn.dataset.approveRun ? "approved" : "rejected";
+        openConfirm({
+          title: decision === "approved" ? "Approve frozen PostTrain run" : "Reject PostTrain run",
+          desc: "Verifies frozen train.jsonl & eval.jsonl SHA-256 before writing approval receipt for " + runId + ".",
+          fields: [
+            { id: "approver", label: "Approver", value: "ops-lead" },
+            { id: "ref", label: "Approval ticket ref", value: decision === "approved" ? "APPR-" + Date.now() : "" },
+            { id: "reason", label: "Note", placeholder: "Optional review note" },
+          ],
+          confirmLabel: decision === "approved" ? "Verify & Approve" : "Reject",
+          danger: decision === "rejected",
+          onConfirm: async () => {
+            const r = await fetch("/api/panel/posttrain/" + encodeURIComponent(runId) + "/approve", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                approver: $("fld-approver").value,
+                approval_ref: $("fld-ref").value,
+                decision,
+                reason: $("fld-reason").value,
+              }),
+            });
+            const body = await r.json();
+            showToast(r.ok ? runId + " -> " + decision : "Error: " + (body.message || r.status));
+            await loadOverview();
+          },
+        });
+      }
+    });
+
+    $("domain-filter").addEventListener("change", renderAll);
+    $("refresh-btn").addEventListener("click", loadOverview);
+    $("tool-domain").addEventListener("change", syncToolRoles);
+    $("tool-role").addEventListener("change", syncRoleTools);
+
+    $("tool-run-btn").addEventListener("click", async () => {
+      const domain_id = $("tool-domain").value;
+      const role_id = $("tool-role").value;
+      const tool_id = $("tool-id").value;
+      const query = $("tool-query").value.trim() || "overview";
+      const resp = await fetch("/v3/tools/call", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ domain_id, role_id, tool_id, args: { query } }),
+      });
+      const data = await resp.json();
+      $("tool-output").textContent = JSON.stringify(data, null, 2);
+    });
+
+    await loadOverview();
+  </script>
+</body>
+</html>`;
+}

@@ -1,0 +1,168 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://memforge.local/schemas/domain-pack-v1.json",
+  "title": "MemForge Domain Pack Manifest (6-Slot Contract)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "api_version",
+    "domain_id",
+    "name",
+    "version",
+    "isolation",
+    "ontology",
+    "tools",
+    "pii_rules",
+    "reward_signals",
+    "eval_suite",
+    "loadouts",
+    "lora_slots"
+  ],
+  "properties": {
+    "api_version": { "const": "memforge/v1" },
+    "domain_id": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_-]{1,31}$"
+    },
+    "name": { "type": "string", "minLength": 2 },
+    "version": { "type": "string", "pattern": "^\\d+\\.\\d+\\.\\d+$" },
+    "description": { "type": "string" },
+    "scenarios": {
+      "type": "array",
+      "items": { "type": "string" },
+      "minItems": 1
+    },
+    "isolation": {
+      "type": "object",
+      "required": ["default_visibility", "allow_cross_domain_read_from"],
+      "properties": {
+        "default_visibility": { "enum": ["private", "team", "restricted"] },
+        "allow_cross_domain_read_from": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      }
+    },
+    "ontology": {
+      "type": "object",
+      "required": ["module", "entities", "relations", "bitemporal_required"],
+      "properties": {
+        "module": { "type": "string" },
+        "bitemporal_required": { "const": true },
+        "entities": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
+        "relations": { "type": "array", "items": { "type": "string" }, "minItems": 1 }
+      }
+    },
+    "tools": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": ["tool_id", "engine", "read_only", "allowed_roles"],
+        "properties": {
+          "tool_id": { "type": "string" },
+          "engine": { "enum": ["ontology-rsi", "codegraph", "wiki", "business-adapter"] },
+          "description": { "type": "string" },
+          "read_only": { "type": "boolean" },
+          "requires_approval": { "type": "boolean", "default": false },
+          "allowed_roles": { "type": "array", "items": { "type": "string" }, "minItems": 1 }
+        }
+      }
+    },
+    "pii_rules": {
+      "type": "object",
+      "required": ["inherit_base_45_rules", "extension_file"],
+      "properties": {
+        "inherit_base_45_rules": { "const": true },
+        "extension_file": { "type": ["string", "null"] }
+      }
+    },
+    "reward_signals": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": ["signal_id", "source", "polarity", "weight", "attribution_window_hours"],
+        "properties": {
+          "signal_id": { "type": "string" },
+          "source": { "type": "string" },
+          "polarity": { "enum": ["positive", "negative", "scalar"] },
+          "weight": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+          "attribution_window_hours": { "type": "integer", "minimum": 0 },
+          "hard_verified": { "type": "boolean", "default": true }
+        }
+      }
+    },
+    "eval_suite": {
+      "type": "object",
+      "required": ["golden_dataset", "min_pass_rate", "max_security_leak_rate", "required_categories"],
+      "properties": {
+        "golden_dataset": { "type": "string" },
+        "min_pass_rate": { "type": "number", "minimum": 0.5, "maximum": 1.0 },
+        "max_security_leak_rate": { "const": 0.0 },
+        "required_categories": {
+          "type": "array",
+          "items": {
+            "enum": [
+              "single_turn_grounding",
+              "temporal_validity",
+              "multi_hop_ontology",
+              "rule_compliance",
+              "abstention_security"
+            ]
+          },
+          "minItems": 5
+        }
+      }
+    },
+    "loadouts": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": ["role_id", "name", "inject_layers", "token_budget", "allowed_tools"],
+        "properties": {
+          "role_id": { "type": "string" },
+          "name": { "type": "string" },
+          "inject_layers": { "type": "array", "items": { "type": "string" } },
+          "token_budget": { "type": "integer", "minimum": 200, "maximum": 16000 },
+          "allowed_tools": { "type": "array", "items": { "type": "string" } }
+        }
+      }
+    },
+    "lora_slots": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": ["slot_id", "target_task", "base_model_family", "promotion_gate", "fallback_trigger"],
+        "properties": {
+          "slot_id": { "type": "string" },
+          "target_task": { "type": "string" },
+          "base_model_family": { "type": "string" },
+          "training_modes": {
+            "type": "array",
+            "items": { "enum": ["sft_lora", "dpo", "grpo"] }
+          },
+          "promotion_gate": {
+            "type": "object",
+            "required": ["min_daily_calls", "min_stable_days", "min_accuracy"],
+            "properties": {
+              "min_daily_calls": { "type": "integer", "minimum": 100 },
+              "min_stable_days": { "type": "integer", "minimum": 7 },
+              "min_accuracy": { "type": "number", "minimum": 0.8, "maximum": 1.0 }
+            }
+          },
+          "fallback_trigger": {
+            "type": "object",
+            "required": ["max_negative_rate_delta", "window_minutes"],
+            "properties": {
+              "max_negative_rate_delta": { "type": "number", "minimum": 0.005, "maximum": 0.2 },
+              "window_minutes": { "type": "integer", "minimum": 5 }
+            }
+          }
+        }
+      }
+    }
+  }
+}

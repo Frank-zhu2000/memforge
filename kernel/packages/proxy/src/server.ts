@@ -1,0 +1,153 @@
+import path from "node:path";
+import { serve } from "@hono/node-server";
+import { createJsonLogger } from "@memforge/contracts";
+import { CasAssetStore, HierarchicalMemoryStore, LlmMemoryDistiller, SkillRegistry } from "@memforge/core";
+import { createDecisionProvider, type DecisionProvider } from "@memforge/decision";
+import { DomainIsolationGuard, DomainPackRegistry } from "@memforge/domain-pack";
+import { KnowledgeToolGateway, LocalCodeGraphEngine, LocalWikiEngine } from "@memforge/knowledge";
+import { AtifLedgerWriter } from "@memforge/ledger";
+import { PiiDefenseEngine } from "@memforge/pii-defense";
+import { createMemForgeProxyApp } from "./app.js";
+import { loadEnvFileSafe } from "./env-loader.js";
+
+async function main(): Promise<void> {
+  loadEnvFileSafe(process.env.MEMFORGE_ENV_FILE);
+  const logger = createJsonLogger({ minLevel: "info" });
+  const repoRoot = path.resolve(process.env.MEMFORGE_REPO_ROOT ?? path.resolve(process.cwd(), "../.."));
+  const port = Number(process.env.MEMFORGE_PROXY_PORT ?? "8787");
+  const upstreamBaseUrl =
+    process.env.MEMFORGE_UPSTREAM_URL?.trim() ||
+    process.env.DASHSCOPE_BASE_URL?.trim() ||
+    process.env.AGENT_BASE_URL?.trim() ||
+    process.env.OPENAI_API_BASE?.trim() ||
+    process.env.MEMOHUB_LLM_BASE_URL?.trim() ||
+    "http://127.0.0.1:11434";
+  const upstreamApiKey =
+    process.env.MEMFORGE_UPSTREAM_API_KEY?.trim() ||
+    process.env.DASHSCOPE_API_KEY?.trim() ||
+    process.env.AGENT_API_KEY?.trim() ||
+    process.env.OPENAI_API_KEY?.trim() ||
+    process.env.MEMOHUB_LLM_API_KEY?.trim() ||
+    "";
+  const ontologyRsiUrl = process.env.MEMFORGE_ONTOLOGY_RSI_URL?.trim() || "http://127.0.0.1:8790";
+  const ledgerDir = process.env.MEMFORGE_LEDGER_DIR?.trim() || path.join(repoRoot, "data", "ledger");
+  const posttrainDir = process.env.MEMFORGE_POSTTRAIN_DIR?.trim() || path.join(repoRoot, "data", "posttrain");
+
+  const registry = DomainPackRegistry.loadFromDirectory({ repoRoot });
+  const guard = new DomainIsolationGuard(registry);
+  const piiDefense = new PiiDefenseEngine({ registry });
+  const ledger = AtifLedgerWriter.fromEnv({
+    fallbackDir: ledgerDir,
+    logger,
+  });
+
+  if (ledger.sink.kind === "clickhouse") {
+    await ledger.ensureSchemaFromFile(path.join(repoRoot, "shared", "contracts", "atif_ledger.sql"));
+  }
+
+  const casStatePath =
+    process.env.MEMFORGE_CAS_STATE_PATH?.trim() || path.join(repoRoot, "data", "cas-state.json");
+  const casStore = new CasAssetStore({
+    ledger,
+    stateFilePath: casStatePath,
+  });
+  const memoryStore = new HierarchicalMemoryStore({ piiDefense, isolationGuard: guard });
+  const skillRegistry = new SkillRegistry({ casStore, piiDefense });
+
+  const toolGateway = new KnowledgeToolGateway({
+    isolationGuard: guard,
+    piiDefense,
+    ontologyRsiUrl,
+    codeGraphEngine: new LocalCodeGraphEngine({ rootDir: repoRoot }),
+    wikiEngine: new LocalWikiEngine({ docsRoot: path.join(repoRoot, "docs") }),
+  });
+
+  let decisionProvider: DecisionProvider | undefined;
+  const hsEndpoint =
+    process.env.MEMFORGE_DECISION_ENDPOINT?.trim() ||
+    process.env.TYPESAFE_BASE_URL?.trim() ||
+    "";
+  if (hsEndpoint) {
+    const providerName =
+      process.env.MEMFORGE_DECISION_PROVIDER?.trim() ||
+      (process.env.TYPESAFE_BASE_URL?.trim() && !process.env.MEMFORGE_DECISION_ENDPOINT?.trim()
+        ? "jev"
+        : "local-hs-decide");
+    const decisionApiKey =
+      process.env.MEMFORGE_DECISION_API_KEY?.trim() ||
+      process.env.TYPESAFE_API_KEY?.trim() ||
+      "";
+    const decisionModel =
+      process.env.MEMFORGE_DECISION_MODEL?.trim() ||
+      process.env.TYPESAFE_DEFAULT_MODEL?.trim() ||
+      "hs-decide-1-flash";
+    const allowedHosts = (process.env.MEMFORGE_DECISION_ALLOWED_HOSTS ?? "")
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    decisionProvider = createDecisionProvider(
+      providerName,
+      {
+        endpoint: hsEndpoint,
+        apiKey: decisionApiKey,
+        model: decisionModel,
+        timeoutMs: Number(process.env.MEMFORGE_DECISION_TIMEOUT_MS ?? "12000"),
+        options: { allowedHosts },
+      },
+      { logger },
+    );
+  }
+
+  const distillerModel =
+    process.env.MEMFORGE_DISTILLER_MODEL?.trim() ||
+    process.env.LLM_PRIMARY_MODEL?.trim() ||
+    process.env.LLM_MODEL?.trim() ||
+    "qwen-plus";
+  const memoryDistiller =
+    upstreamBaseUrl && upstreamApiKey
+      ? new LlmMemoryDistiller({
+          baseUrl: upstreamBaseUrl,
+          apiKey: upstreamApiKey,
+          model: distillerModel,
+          piiDefense,
+          logger,
+        })
+      : undefined;
+
+  const app = createMemForgeProxyApp({
+    upstreamBaseUrl,
+    ...(upstreamApiKey ? { upstreamApiKey } : {}),
+    registry,
+    piiDefense,
+    ledger,
+    casStore,
+    memoryStore,
+    skillRegistry,
+    toolGateway,
+    ontologyRsiUrl,
+    posttrainDir,
+    ...(memoryDistiller ? { memoryDistiller } : {}),
+    ...(decisionProvider ? { decisionProvider } : {}),
+    logger,
+  });
+
+  const server = serve({ fetch: app.fetch, port }, () => {
+    logger.info("proxy.started", {
+      port,
+      panelUrl: `http://127.0.0.1:${port}/panel`,
+      ontologyRsiUrl,
+      domains: registry.listDomainIds(),
+      ledgerKind: ledger.sink.kind,
+    });
+  });
+
+  const shutdown = async (): Promise<void> => {
+    server.close();
+    await ledger.close();
+    process.exit(0);
+  };
+  process.on("SIGINT", () => void shutdown());
+  process.on("SIGTERM", () => void shutdown());
+}
+
+void main();

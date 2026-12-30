@@ -1,0 +1,23 @@
+{
+  "name": "@memforge/core",
+  "version": "0.1.0",
+  "type": "module",
+  "license": "MIT",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -b"
+  },
+  "dependencies": {
+    "@memforge/contracts": "workspace:*",
+    "@memforge/decision": "workspace:*",
+    "@memforge/domain-pack": "workspace:*",
+    "@memforge/ledger": "workspace:*",
+    "@memforge/pii-defense": "workspace:*",
+    "zod": "^3.24.2"
+  }
+}
