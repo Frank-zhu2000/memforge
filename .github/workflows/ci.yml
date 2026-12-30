@@ -115,9 +115,9 @@ jobs:
           python-version: "3.11"
       - name: Install dependencies & build kernel
         run: |
-          cd kernel && pnpm install --frozen-lockfile && pnpm typecheck
-          cd ../services/ontology-rsi && uv sync --frozen --extra falkordb --no-editable
-          cd ../plugins/posttrain-plugin && uv sync --frozen --no-editable
+          (cd kernel && pnpm install --frozen-lockfile && pnpm typecheck)
+          (cd services/ontology-rsi && uv sync --frozen --extra falkordb --no-editable)
+          (cd plugins/posttrain-plugin && uv sync --frozen --no-editable)
       - name: Initialize ClickHouse memforge DDL
         run: |
           curl -fsS "http://127.0.0.1:8123/" --data-binary "CREATE DATABASE IF NOT EXISTS memforge"
