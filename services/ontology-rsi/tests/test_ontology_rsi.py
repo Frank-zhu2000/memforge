@@ -647,5 +647,134 @@ def test_atomic_domain_pack_hot_reload_and_fail_closed_protection(tmp_path: Path
     assert sorted(h_after["domains"]) == ["engineering", "sre"]
 
 
+def test_memory_hygiene_stale_decay_duplicate_entities_and_conflict_proposals() -> None:
+    app = create_ontology_rsi_app(repo_root=REPO_ROOT)
+    client = TestClient(app)
+
+    t_old = datetime(2026, 1, 1, 0, 0, tzinfo=timezone.utc)
+    t_recent = datetime(2026, 11, 20, 0, 0, tzinfo=timezone.utc)
+    t_now = datetime(2026, 12, 1, 0, 0, tzinfo=timezone.utc)
+
+    # 1. Seed near-duplicate entities + active edges (1 stale low-proof, 2 conflicting active facts)
+    r_ent = client.post(
+        "/v1/domains/sre/entities",
+        json={
+            "entities": [
+                {
+                    "uuid": "svc-gw-1",
+                    "entity_type": "ServiceNode",
+                    "canonical_key": "gateway-edge",
+                    "name": "核心网关 gateway edge",
+                    "tier": "tier0",
+                    "created_at": t_old.isoformat(),
+                },
+                {
+                    "uuid": "svc-gw-dup",
+                    "entity_type": "ServiceNode",
+                    "canonical_key": "gateway-edge-dup",
+                    "name": "核心网关 gateway edge",
+                    "tier": "tier0",
+                    "created_at": t_recent.isoformat(),
+                },
+                {
+                    "uuid": "rb-old",
+                    "entity_type": "RunbookSOP",
+                    "canonical_key": "RB-OLD",
+                    "name": "旧止血手册",
+                    "runbook_code": "RB-OLD",
+                    "created_at": t_old.isoformat(),
+                },
+                {
+                    "uuid": "rb-hot",
+                    "entity_type": "RunbookSOP",
+                    "canonical_key": "RB-HOT",
+                    "name": "连接池止血手册",
+                    "runbook_code": "RB-HOT",
+                    "created_at": t_recent.isoformat(),
+                },
+            ]
+        },
+    )
+    assert r_ent.status_code == 200
+
+    r_edge = client.post(
+        "/v1/domains/sre/edges",
+        json={
+            "edges": [
+                {
+                    "uuid": "edge-stale-1",
+                    "relation": "MITIGATED_BY_RUNBOOK",
+                    "source_uuid": "svc-gw-1",
+                    "target_uuid": "rb-old",
+                    "fact": "长期未命中的陈旧低证据临时处置规则",
+                    "valid_at": t_old.isoformat(),
+                    "created_at": t_old.isoformat(),
+                    "proof_count": 1,
+                },
+                {
+                    "uuid": "edge-conflict-strong",
+                    "relation": "MITIGATED_BY_RUNBOOK",
+                    "source_uuid": "svc-gw-1",
+                    "target_uuid": "rb-hot",
+                    "fact": "连接池满时先限流并扩容只读副本",
+                    "valid_at": t_recent.isoformat(),
+                    "created_at": t_recent.isoformat(),
+                    "proof_count": 4,
+                },
+                {
+                    "uuid": "edge-conflict-weak",
+                    "relation": "MITIGATED_BY_RUNBOOK",
+                    "source_uuid": "svc-gw-1",
+                    "target_uuid": "rb-hot",
+                    "fact": "连接池满时直接重启主库",
+                    "valid_at": t_recent.isoformat(),
+                    "created_at": t_recent.isoformat(),
+                    "proof_count": 1,
+                },
+            ]
+        },
+    )
+    assert r_edge.status_code == 200
+
+    # 2. Dry-run pass detects all 3 governance findings without mutating graph
+    dry = client.post(
+        "/v1/domains/sre/hygiene",
+        json={"dry_run": True, "stale_days": 90, "dedup_threshold": 0.7, "as_of": t_now.isoformat()},
+    )
+    assert dry.status_code == 200
+    d_body = dry.json()
+    assert len(d_body["stale_candidates"]) == 1
+    assert d_body["stale_candidates"][0]["edge_uuid"] == "edge-stale-1"
+    assert d_body["decayed_edge_ids"] == []
+    assert len(d_body["duplicate_entity_clusters"]) == 1
+    assert d_body["duplicate_entity_clusters"][0]["canonical_uuid"] == "svc-gw-1"
+    assert len(d_body["conflict_proposals"]) == 1
+    assert d_body["conflict_proposals"][0]["keep_edge_uuid"] == "edge-conflict-strong"
+    assert d_body["conflict_proposals"][0]["supersede_edge_uuid"] == "edge-conflict-weak"
+
+    # 3. Apply pass soft-decays stale edge while preserving historical as_of replay!
+    applied = client.post(
+        "/v1/domains/sre/hygiene",
+        json={"dry_run": False, "stale_days": 90, "as_of": t_now.isoformat()},
+    )
+    assert applied.status_code == 200
+    assert applied.json()["decayed_edge_ids"] == ["edge-stale-1"]
+
+    # Historical as_of (2026-02-01) STILL sees edge-stale-1 (lossless anti-time-travel!)
+    q_hist = client.post(
+        "/v1/domains/sre/query",
+        json={"query": "陈旧低证据临时处置", "as_of": "2026-02-01T00:00:00Z"},
+    ).json()
+    assert "edge-stale-1" in q_hist["used_edge_ids"]
+
+    # Post-hygiene as_of (2026-12-05) no longer retrieves decayed stale edge!
+    q_now = client.post(
+        "/v1/domains/sre/query",
+        json={"query": "陈旧低证据临时处置", "as_of": "2026-12-05T00:00:00Z"},
+    ).json()
+    assert "edge-stale-1" not in q_now["used_edge_ids"]
+
+
+
 
 

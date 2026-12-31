@@ -1,0 +1,48 @@
+# Standalone Prometheus / Alertmanager Alerting Rules for MemForge
+groups:
+  - name: memforge.platform.rules
+    rules:
+      - alert: MemForgeLedgerRowsDropped
+        expr: increase(memforge_ledger_rows_dropped[5m]) > 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "MemForge ATIF ledger dropped rows"
+          description: "ATIF ledger buffer overflowed and dropped rows in the last 5m; check ClickHouse sink health."
+
+      - alert: MemForgeCircuitBreakerTripped
+        expr: sum by (domain, slot) (increase(memforge_circuit_breaker_trips_total[15m])) > 0
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "MemForge LoRA circuit breaker tripped ({{ $labels.domain }}/{{ $labels.slot }})"
+          description: "Active LoRA slot was rolled back to 0%, unloaded from vLLM, and routed to outer-flywheel /refine."
+
+      - alert: MemForgeRefineQueueBacklog
+        expr: memforge_refine_queue_depth{state="queued"} > 50
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "MemForge async /refine queue backlog > 50"
+          description: "Outer-flywheel async queue depth remained above 50 jobs for 5 consecutive minutes."
+
+      - alert: MemForgeProxyHighP95Latency
+        expr: histogram_quantile(0.95, sum by (domain, le) (rate(memforge_proxy_request_duration_ms_bucket[5m]))) > 3000
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "MemForge Proxy P95 latency > 3000ms ({{ $labels.domain }})"
+          description: "Domain {{ $labels.domain }} P95 latency exceeded 3000ms over a 5m rolling window."
+
+      - alert: MemForgeDomainReloadFailed
+        expr: increase(memforge_domain_reload_total{status="failed"}[15m]) > 0
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "MemForge Domain Pack hot-reload validation failed"
+          description: "A Domain Pack hot-reload attempt was rejected fail-closed; previous generation remains active."

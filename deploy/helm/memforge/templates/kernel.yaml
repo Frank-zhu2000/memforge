@@ -1,0 +1,90 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name }}-kernel-proxy
+  labels:
+    app.kubernetes.io/name: memforge-kernel
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  replicas: {{ .Values.kernel.replicas }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: memforge-kernel
+      app.kubernetes.io/instance: {{ .Release.Name }}
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: memforge-kernel
+        app.kubernetes.io/instance: {{ .Release.Name }}
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: kernel-proxy
+          image: "{{ .Values.kernel.image.repository }}:{{ .Values.kernel.image.tag }}"
+          imagePullPolicy: {{ .Values.kernel.image.pullPolicy }}
+          ports:
+            - name: http
+              containerPort: {{ .Values.kernel.port }}
+          env:
+            - name: MEMFORGE_PROXY_PORT
+              value: "{{ .Values.kernel.port }}"
+            - name: MEMFORGE_ONTOLOGY_RSI_URL
+              value: "http://{{ .Release.Name }}-ontology-rsi:{{ .Values.ontologyRsi.port }}"
+            - name: MEMFORGE_CLICKHOUSE_URL
+              value: {{ .Values.dependencies.clickhouseUrl | quote }}
+            - name: MEMFORGE_CLICKHOUSE_DATABASE
+              value: {{ .Values.dependencies.clickhouseDatabase | quote }}
+            - name: MEMFORGE_REDIS_URL
+              value: {{ .Values.dependencies.redisUrl | quote }}
+            - name: MEMFORGE_REDIS_KEY_PREFIX
+              value: {{ .Values.dependencies.redisKeyPrefix | quote }}
+            - name: MEMFORGE_UPSTREAM_URL
+              value: {{ .Values.dependencies.upstreamUrl | quote }}
+            - name: MEMFORGE_DISTILLER_MODEL
+              value: {{ .Values.dependencies.distillerModel | quote }}
+            - name: MEMFORGE_OTLP_ENDPOINT
+              value: {{ .Values.dependencies.otlpEndpoint | quote }}
+            - name: MEMFORGE_VLLM_URL
+              value: {{ .Values.dependencies.vllmUrl | quote }}
+            - name: MEMFORGE_DOMAIN_RPM_LIMIT
+              value: "{{ .Values.dependencies.domainRpmLimit }}"
+          {{- if .Values.dependencies.existingSecretName }}
+          envFrom:
+            - secretRef:
+                name: {{ .Values.dependencies.existingSecretName | quote }}
+                optional: true
+          {{- end }}
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 15
+            periodSeconds: 20
+          resources:
+            {{- toYaml .Values.kernel.resources | nindent 12 }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ .Release.Name }}-kernel-proxy
+  labels:
+    app.kubernetes.io/name: memforge-kernel
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  type: ClusterIP
+  ports:
+    - name: http
+      port: {{ .Values.kernel.port }}
+      targetPort: http
+  selector:
+    app.kubernetes.io/name: memforge-kernel
+    app.kubernetes.io/instance: {{ .Release.Name }}

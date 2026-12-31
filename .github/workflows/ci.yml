@@ -22,14 +22,15 @@ jobs:
           python-version: "3.11"
       - name: Validate shared contracts & Domain Packs
         run: uv run scripts/validate_packs.py
-      - name: Zero-Hardcode Red-Line Scan across Core Runtimes
+      - name: Zero-Hardcode Red-Line Scan across Core Runtimes & SDKs
         run: |
           PATTERN='ecommerce|engineering|shopping_guide|document_audit|cn_mobile|payment_trade_token|ProductSKU|AuditRule|CodingRule|ecom_|eng_|sre_|RunbookSOP|AlertRule|ChangeWindow|PostmortemIncident'
           if grep -rnE "$PATTERN" \
             kernel/packages/*/src \
             services/ontology-rsi/src/ontology_rsi \
-            plugins/posttrain-plugin/src/posttrain_plugin; then
-            echo "::error::Domain hardcoding detected inside core runtime source!"
+            plugins/posttrain-plugin/src/posttrain_plugin \
+            sdk/python/src/memforge_sdk; then
+            echo "::error::Domain hardcoding detected inside core runtime or SDK source!"
             exit 1
           fi
           echo "Zero-Hardcode Scan: PASS"
@@ -47,7 +48,7 @@ jobs:
           node-version: "22"
           cache: pnpm
           cache-dependency-path: kernel/pnpm-lock.yaml
-      - name: Install, Typecheck & Test (10 packages)
+      - name: Install, Typecheck & Test (11 packages)
         working-directory: kernel
         run: |
           pnpm install --frozen-lockfile
@@ -72,6 +73,10 @@ jobs:
         run: |
           uv sync --frozen --extra dev --no-editable
           uv run pytest -v
+      - name: Test sdk/python (zero-dependency Python SDK)
+        working-directory: sdk/python
+        run: |
+          uv run --with pytest pytest -v
 
   e2e-and-persistence:
     name: Full-Platform E2E + ClickHouse & FalkorDB Persistence

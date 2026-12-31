@@ -1,0 +1,72 @@
+{{- if .Values.monitoring.serviceMonitor.enabled }}
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: {{ .Release.Name }}-kernel-proxy
+  labels:
+    app.kubernetes.io/name: memforge-kernel
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: memforge-kernel
+      app.kubernetes.io/instance: {{ .Release.Name }}
+  endpoints:
+    - port: http
+      path: /metrics
+      interval: {{ .Values.monitoring.serviceMonitor.interval }}
+{{- end }}
+---
+{{- if .Values.monitoring.prometheusRule.enabled }}
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: {{ .Release.Name }}-alerts
+  labels:
+    app.kubernetes.io/name: memforge
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  groups:
+    - name: memforge.platform.rules
+      rules:
+        - alert: MemForgeLedgerRowsDropped
+          expr: increase(memforge_ledger_rows_dropped[5m]) > 0
+          for: 1m
+          labels:
+            severity: critical
+          annotations:
+            summary: "MemForge ATIF ledger dropped rows"
+            description: "ATIF ledger buffer overflowed and dropped rows in the last 5m; check ClickHouse connectivity."
+        - alert: MemForgeCircuitBreakerTripped
+          expr: sum by (domain, slot) (increase(memforge_circuit_breaker_trips_total[15m])) > 0
+          for: 0m
+          labels:
+            severity: warning
+          annotations:
+            summary: "MemForge LoRA circuit breaker tripped ({{ "{{ $labels.domain }}" }}/{{ "{{ $labels.slot }}" }})"
+            description: "Active LoRA slot was automatically rolled back to 0% and outer-flywheel /refine patch enqueued."
+        - alert: MemForgeRefineQueueBacklog
+          expr: memforge_refine_queue_depth{state="queued"} > {{ .Values.monitoring.prometheusRule.refineQueueBacklogThreshold }}
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "MemForge async /refine queue backlog exceeds threshold"
+            description: "More than {{ .Values.monitoring.prometheusRule.refineQueueBacklogThreshold }} outer-flywheel jobs queued for 5m."
+        - alert: MemForgeProxyHighP95Latency
+          expr: histogram_quantile(0.95, sum by (domain, le) (rate(memforge_proxy_request_duration_ms_bucket[5m]))) > {{ .Values.monitoring.prometheusRule.p95LatencyThresholdMs }}
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "MemForge Proxy P95 latency exceeded {{ .Values.monitoring.prometheusRule.p95LatencyThresholdMs }}ms"
+            description: "Domain {{ "{{ $labels.domain }}" }} P95 latency exceeded SLA over the last 5 minutes."
+        - alert: MemForgeDomainReloadFailed
+          expr: increase(memforge_domain_reload_total{status="failed"}[15m]) > 0
+          for: 0m
+          labels:
+            severity: warning
+          annotations:
+            summary: "MemForge Domain Pack hot-reload validation failed"
+            description: "A Domain Pack reload attempt failed fail-closed validation; active generation remains untouched."
+{{- end }}
