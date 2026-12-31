@@ -3,11 +3,11 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { Hono } from "hono";
 import { describe, expect, it } from "vitest";
-import { CasAssetStore, HierarchicalMemoryStore } from "@memforge/core";
+import { CasAssetStore, HierarchicalMemoryStore, InMemorySharedStateStore } from "@memforge/core";
 import { DomainPackRegistry } from "@memforge/domain-pack";
 import { AtifLedgerWriter, MemoryAtifSink } from "@memforge/ledger";
 import { PiiDefenseEngine } from "@memforge/pii-defense";
-import { mountMemoryPanelRoutes } from "../src/index.js";
+import { mountMemoryPanelRoutes, PanelEventHub } from "../src/index.js";
 
 const REPO_ROOT = path.resolve(__dirname, "../../../..");
 
@@ -44,6 +44,16 @@ describe("@memforge/panel — Control Console & Native Approval Bridge", () => {
           positive_samples: 1,
           negative_samples: 1,
           dropped_time_travel_leaks: 0,
+          blind_eval: {
+            eval_run_id: "eval-panel-1",
+            passed: true,
+            pass_rate: 0.96,
+            baseline_pass_rate: 0.84,
+            security_leak_rate: 0.0,
+            improved_count: 3,
+            regressed_count: 0,
+            summary: "PASS 96%",
+          },
         }),
         "utf8",
       );
@@ -219,6 +229,41 @@ describe("@memforge/panel — Control Console & Native Approval Bridge", () => {
       expect(sseText).toContain("event: connected");
       expect(sseText).toContain("event: audit_log");
       expect(sseText).toContain("APPR-PANEL-01");
+
+      // 7. Audit pagination (offset=1&limit=1) & Blind Eval Trend exposure
+      const page2 = (await (await app.request("/api/panel/audit?offset=1&limit=1")).json()) as {
+        source: string;
+        events: Array<{ approval_ref: string }>;
+        offset: number;
+      };
+      expect(page2.source).toBe("memory");
+      expect(page2.offset).toBe(1);
+      expect(page2.events).toHaveLength(1);
+      expect(page2.events[0]?.approval_ref).toBe("APPR-PANEL-01");
+
+      const ovTrends = (await (await app.request("/api/panel/overview")).json()) as {
+        eval_trends: Array<{ run_id: string; pass_rate: number; security_leak_rate: number }>;
+      };
+      expect(ovTrends.eval_trends[0]?.run_id).toBe("pt-ecom-001");
+      expect(ovTrends.eval_trends[0]?.pass_rate).toBe(0.96);
+
+      // 8. Cross-replica Pub/Sub SSE bus relays events from Hub A to Hub B without double delivery!
+      const sharedBus = new InMemorySharedStateStore("mf-pubsub");
+      const hubA = new PanelEventHub({ instanceId: "rep-a" });
+      const hubB = new PanelEventHub({ instanceId: "rep-b" });
+      await hubA.attachSharedBus(sharedBus);
+      await hubB.attachSharedBus(sharedBus);
+
+      const seenA: string[] = [];
+      const seenB: string[] = [];
+      hubA.subscribe((f) => seenA.push(`${f.type}:${String(f.data.slot_id)}`));
+      hubB.subscribe((f) => seenB.push(`${f.type}:${String(f.data.slot_id)}`));
+
+      hubA.publish("circuit_breaker", { domain_id: "ecommerce", slot_id: "ecom_doc_audit_v1" });
+      await hubA.flushSharedPublishes();
+      expect(seenA).toEqual(["circuit_breaker:ecom_doc_audit_v1"]);
+      expect(seenB).toEqual(["circuit_breaker:ecom_doc_audit_v1"]);
+      await Promise.all([hubA.close(), hubB.close()]);
     } finally {
       rmSync(tmpPostTrain, { recursive: true, force: true });
     }

@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import type { AdminAuditAction, AdminAuditLogRow } from "@memforge/contracts";
+import { AdminAuditActionSchema, type AdminAuditAction, type AdminAuditLogRow } from "@memforge/contracts";
 import type { SharedStateStore } from "@memforge/core";
 import { formatClickHouseUtc, type AtifLedgerWriter } from "@memforge/ledger";
 import type { PiiDefenseEngine } from "@memforge/pii-defense";
@@ -24,24 +24,31 @@ export function formatSseFrame(envelope: PanelSseEnvelope): string {
 
 /**
  * Zero-dependency Server-Sent Events (SSE) broadcaster for `/panel`.
- * Keeps a bounded replay ring (`Last-Event-ID`) and guarantees clean unsubscribe on disconnect.
+ * Supports bounded `Last-Event-ID` replay, clean unsubscribe, and optional cross-replica
+ * Redis Pub/Sub fan-out (`attachSharedBus`) so events emitted on Replica A reach SSE
+ * clients connected to Replica B in milliseconds without double-delivery.
  */
 export class PanelEventHub {
+  readonly instanceId: string;
   private seq = 0;
   private readonly history: PanelSseEnvelope[] = [];
   private readonly subscribers = new Set<(frame: PanelSseEnvelope) => void>();
   private readonly maxHistory: number;
+  private sharedBus: SharedStateStore | undefined;
+  private unsubscribeBus: (() => Promise<void>) | null = null;
+  private readonly pendingPublishes = new Set<Promise<void>>();
 
-  constructor(opts: { readonly maxHistory?: number } = {}) {
+  constructor(opts: { readonly maxHistory?: number; readonly instanceId?: string } = {}) {
+    this.instanceId = opts.instanceId ?? randomUUID().slice(0, 8);
     this.maxHistory = Math.max(20, opts.maxHistory ?? 100);
   }
 
-  publish(type: PanelSseEventType, data: Record<string, unknown>): PanelSseEnvelope {
+  private emitLocal(type: PanelSseEventType, data: Record<string, unknown>, timestamp?: string): PanelSseEnvelope {
     this.seq += 1;
     const envelope: PanelSseEnvelope = {
       id: this.seq,
       type,
-      timestamp: new Date().toISOString(),
+      timestamp: timestamp ?? new Date().toISOString(),
       data,
     };
     this.history.push(envelope);
@@ -56,6 +63,62 @@ export class PanelEventHub {
       }
     }
     return envelope;
+  }
+
+  async attachSharedBus(stateStore: SharedStateStore): Promise<void> {
+    if (this.unsubscribeBus) {
+      await this.unsubscribeBus().catch(() => undefined);
+      this.unsubscribeBus = null;
+    }
+    this.sharedBus = stateStore;
+    this.unsubscribeBus = await stateStore.subscribe("panel:events", (raw) => {
+      try {
+        const msg = JSON.parse(raw) as {
+          origin?: string;
+          type?: PanelSseEventType;
+          timestamp?: string;
+          data?: Record<string, unknown>;
+        };
+        if (!msg || msg.origin === this.instanceId || !msg.type || !msg.data) return;
+        this.emitLocal(msg.type, msg.data, msg.timestamp);
+      } catch {
+        // Ignore malformed Pub/Sub payloads
+      }
+    });
+  }
+
+  publish(type: PanelSseEventType, data: Record<string, unknown>): PanelSseEnvelope {
+    const envelope = this.emitLocal(type, data);
+    if (this.sharedBus && type !== "connected") {
+      const wire = JSON.stringify({
+        origin: this.instanceId,
+        type,
+        timestamp: envelope.timestamp,
+        data,
+      });
+      const p = this.sharedBus
+        .publish("panel:events", wire)
+        .then(() => undefined)
+        .catch(() => undefined)
+        .finally(() => {
+          this.pendingPublishes.delete(p);
+        });
+      this.pendingPublishes.add(p);
+    }
+    return envelope;
+  }
+
+  async flushSharedPublishes(): Promise<void> {
+    await Promise.allSettled([...this.pendingPublishes]);
+  }
+
+  async close(): Promise<void> {
+    await this.flushSharedPublishes();
+    if (this.unsubscribeBus) {
+      await this.unsubscribeBus().catch(() => undefined);
+      this.unsubscribeBus = null;
+    }
+    this.sharedBus = undefined;
   }
 
   subscribe(listener: (frame: PanelSseEnvelope) => void): () => void {
@@ -189,15 +252,96 @@ export class AdminAuditRecorder {
     await Promise.allSettled([...this.pendingSharedWrites]);
   }
 
-  list(opts: { readonly domainId?: string; readonly action?: string; readonly limit?: number } = {}): readonly AdminAuditLogRow[] {
+  list(opts: {
+    readonly domainId?: string;
+    readonly action?: string;
+    readonly actor?: string;
+    readonly sinceIso?: string;
+    readonly untilIso?: string;
+    readonly limit?: number;
+    readonly offset?: number;
+  } = {}): readonly AdminAuditLogRow[] {
     const limit = Math.max(1, Math.min(this.maxRecent, opts.limit ?? 50));
-    const out: AdminAuditLogRow[] = [];
+    const offset = Math.max(0, Math.floor(opts.offset ?? 0));
+    const sinceMs = opts.sinceIso ? Date.parse(opts.sinceIso) : NaN;
+    const untilMs = opts.untilIso ? Date.parse(opts.untilIso) : NaN;
+
+    const filtered: AdminAuditLogRow[] = [];
     for (const row of this.recent) {
       if (opts.domainId && row.domain_id !== opts.domainId) continue;
       if (opts.action && row.action !== opts.action) continue;
-      out.push(row);
-      if (out.length >= limit) break;
+      if (opts.actor && row.actor !== opts.actor) continue;
+      if (!Number.isNaN(sinceMs) || !Number.isNaN(untilMs)) {
+        const rowMs = Date.parse(String(row.created_at ?? "").replace(" ", "T") + "Z");
+        if (!Number.isNaN(sinceMs) && rowMs < sinceMs) continue;
+        if (!Number.isNaN(untilMs) && rowMs > untilMs) continue;
+      }
+      filtered.push(row);
     }
-    return out;
+    return filtered.slice(offset, offset + limit);
+  }
+
+  /**
+   * Paginated audit query supporting long-term ClickHouse history (`source="clickhouse"` or
+   * `source="auto"` when time-range/offset pagination is requested on a ClickHouse ledger),
+   * failing soft to the local/Redis-hydrated ring buffer.
+   */
+  async query(opts: {
+    readonly domainId?: string;
+    readonly action?: string;
+    readonly actor?: string;
+    readonly sinceIso?: string;
+    readonly untilIso?: string;
+    readonly limit?: number;
+    readonly offset?: number;
+    readonly source?: "auto" | "memory" | "clickhouse";
+  } = {}): Promise<{
+    readonly source: "clickhouse" | "memory";
+    readonly events: readonly AdminAuditLogRow[];
+    readonly limit: number;
+    readonly offset: number;
+  }> {
+    const limit = Math.max(1, Math.min(500, Math.floor(opts.limit ?? 50)));
+    const offset = Math.max(0, Math.floor(opts.offset ?? 0));
+    const mode = opts.source ?? "auto";
+    const wantClickHouse =
+      mode === "clickhouse" ||
+      (mode === "auto" &&
+        this.deps.ledger.sink.kind === "clickhouse" &&
+        Boolean(opts.sinceIso || opts.untilIso || offset > 0));
+
+    if (wantClickHouse) {
+      try {
+        const parsedAction = opts.action ? AdminAuditActionSchema.safeParse(opts.action) : null;
+        if (parsedAction && !parsedAction.success) {
+          return { source: "clickhouse", events: [], limit, offset };
+        }
+        const chRows = await this.deps.ledger.queryAdminAuditLogs({
+          ...(opts.domainId ? { domainId: opts.domainId } : {}),
+          ...(parsedAction?.success ? { action: parsedAction.data } : {}),
+          ...(opts.actor ? { actor: opts.actor } : {}),
+          ...(opts.sinceIso ? { sinceIso: opts.sinceIso } : {}),
+          ...(opts.untilIso ? { untilIso: opts.untilIso } : {}),
+          limit,
+          offset,
+        });
+        if (chRows !== null) {
+          return { source: "clickhouse", events: chRows, limit, offset };
+        }
+      } catch {
+        // Fail-soft to in-memory ring when ClickHouse read transiently fails
+      }
+    }
+
+    const events = this.list({
+      ...(opts.domainId ? { domainId: opts.domainId } : {}),
+      ...(opts.action ? { action: opts.action } : {}),
+      ...(opts.actor ? { actor: opts.actor } : {}),
+      ...(opts.sinceIso ? { sinceIso: opts.sinceIso } : {}),
+      ...(opts.untilIso ? { untilIso: opts.untilIso } : {}),
+      limit,
+      offset,
+    });
+    return { source: "memory", events, limit, offset };
   }
 }

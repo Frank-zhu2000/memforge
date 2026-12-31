@@ -17,7 +17,7 @@ import {
 import { ClickHouseAtifSink } from "./clickhouse-sink.js";
 import { formatClickHouseUtc } from "./format.js";
 import { JsonlAtifSink, MemoryAtifSink } from "./jsonl-sink.js";
-import type { LedgerSink, LedgerSinkConfig, LedgerSinkStats } from "./types.js";
+import type { AdminAuditQueryOptions, LedgerSink, LedgerSinkConfig, LedgerSinkStats } from "./types.js";
 
 export type AtifTrajectoryInput = Omit<AtifTrajectoryRow, "created_at" | "as_of_ts"> & {
   readonly as_of_ts?: string | Date;
@@ -161,6 +161,11 @@ export class AtifLedgerWriter {
     });
     this.sink.enqueue("admin_audit_logs", validated);
     return validated;
+  }
+
+  async queryAdminAuditLogs(opts: AdminAuditQueryOptions = {}): Promise<readonly AdminAuditLogRow[] | null> {
+    if (!this.sink.queryAdminAuditLogs) return null;
+    return this.sink.queryAdminAuditLogs(opts);
   }
 
   async flush(): Promise<void> {

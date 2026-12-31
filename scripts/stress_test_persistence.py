@@ -725,6 +725,14 @@ def main() -> int:
                 assert rel_json["generation"] == 2
                 assert rel_json["ontology_rsi"]["ok"] is True and rel_json["ontology_rsi"]["generation"] == 2
 
+                # Flush audit record into ClickHouse and verify ClickHouse-backed historical audit pagination!
+                assert hc.post(f"{proxy2_url}/v1/ledger/flush").status_code == 200
+                ch_audit = hc.get(f"{proxy2_url}/api/panel/audit?source=clickhouse&action=domain_pack_reload&limit=10")
+                assert ch_audit.status_code == 200
+                ch_audit_json = ch_audit.json()
+                assert ch_audit_json["source"] == "clickhouse", f"Expected ClickHouse audit source: {ch_audit_json}"
+                assert len(ch_audit_json["events"]) >= 1, f"ClickHouse admin_audit_logs query empty: {ch_audit_json}"
+
                 # Check Prometheus Histogram buckets & ROI telemetry on Replica #1
                 m1 = hc.get(f"{proxy_url}/metrics")
                 assert m1.status_code == 200

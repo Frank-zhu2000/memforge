@@ -326,47 +326,115 @@ export class DomainRateLimiter {
 }
 
 /**
- * Isolated Control Plane administrator guard protecting `/panel` and `/api/panel/*`.
+ * Isolated Control Plane 3-Tier RBAC guard protecting `/panel` and `/api/panel/*`.
  * Strictly separate from tenant business API keys (`MEMFORGE_AUTH_KEYS_JSON`).
  *
- * Accepts:
- * - `X-MemForge-Admin-Token: <token>`
- * - `Authorization: Bearer <token>`
- * - `Authorization: Basic <base64(user:token)>` (native browser Basic Auth dialog for `/panel`)
+ * Role hierarchy (monotonic):
+ * - `viewer`   (1): read-only access to `/panel`, `/api/panel/overview`, `/api/panel/audit`, `/api/panel/events`
+ * - `approver` (2): `viewer` + PostTrain & Golden Eval candidate approval/rejection
+ * - `admin`    (3): full control including Domain Pack hot-reload & hygiene mutations
+ *
+ * Backwards-compatible: a single `MEMFORGE_PANEL_ADMIN_TOKEN` grants `{ actor: "panel-admin", role: "admin" }`.
+ * Multi-role deployments can configure `MEMFORGE_PANEL_RBAC_JSON`:
+ *   `[{"token":"...","actor":"alice","role":"viewer"},{"token":"...","actor":"bob","role":"approver"}]`
  */
+
+export type PanelRole = "viewer" | "approver" | "admin";
+
+export interface PanelRbacAccount {
+  readonly token: string;
+  readonly actor: string;
+  readonly role: PanelRole;
+}
+
+export interface PanelPrincipal {
+  readonly actor: string;
+  readonly role: PanelRole;
+  readonly authKind: "open_dev" | "panel_token";
+}
+
+export type PanelAuthCheckResult =
+  | { readonly ok: true; readonly principal: PanelPrincipal }
+  | { readonly ok: false; readonly status: 401 | 403; readonly error: string; readonly message: string };
+
+const PANEL_ROLE_RANK: Record<PanelRole, number> = {
+  viewer: 1,
+  approver: 2,
+  admin: 3,
+};
+
+function isValidPanelRole(val: unknown): val is PanelRole {
+  return val === "viewer" || val === "approver" || val === "admin";
+}
+
 export class PanelAdminAuthGuard {
   readonly enabled: boolean;
-  private readonly adminToken: string;
+  private readonly accounts: readonly PanelRbacAccount[];
 
-  constructor(adminToken = "") {
-    this.adminToken = adminToken.trim();
-    this.enabled = this.adminToken.length > 0;
+  constructor(input: string | { readonly adminToken?: string; readonly accounts?: readonly PanelRbacAccount[] } = "") {
+    const list: PanelRbacAccount[] = [];
+    if (typeof input === "string") {
+      const tok = input.trim();
+      if (tok) list.push({ token: tok, actor: "panel-admin", role: "admin" });
+    } else {
+      const tok = (input.adminToken ?? "").trim();
+      if (tok) list.push({ token: tok, actor: "panel-admin", role: "admin" });
+      for (const acc of input.accounts ?? []) {
+        const t = acc.token.trim();
+        if (t && isValidPanelRole(acc.role)) {
+          list.push({ token: t, actor: acc.actor.trim() || `panel-${acc.role}`, role: acc.role });
+        }
+      }
+    }
+    this.accounts = list;
+    this.enabled = this.accounts.length > 0;
   }
 
   static fromEnv(env: Readonly<Record<string, string | undefined>> = process.env): PanelAdminAuthGuard {
-    return new PanelAdminAuthGuard(env.MEMFORGE_PANEL_ADMIN_TOKEN ?? "");
+    const adminToken = (env.MEMFORGE_PANEL_ADMIN_TOKEN ?? "").trim();
+    const rawRbac = (env.MEMFORGE_PANEL_RBAC_JSON ?? "").trim();
+    const accounts: PanelRbacAccount[] = [];
+    if (rawRbac) {
+      try {
+        const parsed = JSON.parse(rawRbac) as unknown;
+        if (Array.isArray(parsed)) {
+          for (const item of parsed) {
+            if (!item || typeof item !== "object") continue;
+            const rec = item as Record<string, unknown>;
+            if (typeof rec.token === "string" && rec.token.trim() && isValidPanelRole(rec.role)) {
+              accounts.push({
+                token: rec.token.trim(),
+                actor: typeof rec.actor === "string" && rec.actor.trim() ? rec.actor.trim() : `panel-${rec.role}`,
+                role: rec.role,
+              });
+            }
+          }
+        }
+      } catch {
+        // Ignore malformed RBAC JSON; fall back cleanly to adminToken if present
+      }
+    }
+    return new PanelAdminAuthGuard({ adminToken, accounts });
   }
 
-  private constantEquals(candidate: string): boolean {
-    const a = Buffer.from(candidate, "utf8");
-    const b = Buffer.from(this.adminToken, "utf8");
+  private constantEquals(aStr: string, bStr: string): boolean {
+    const a = Buffer.from(aStr, "utf8");
+    const b = Buffer.from(bStr, "utf8");
     return a.length === b.length && timingSafeEqual(a, b);
   }
 
-  verify(input: {
+  private extractCandidateToken(input: {
     readonly authorizationHeader?: string | undefined;
     readonly adminTokenHeader?: string | undefined;
-  }): boolean {
-    if (!this.enabled) return true;
-
+  }): string | null {
     const direct = (input.adminTokenHeader ?? "").trim();
-    if (direct && this.constantEquals(direct)) return true;
+    if (direct) return direct;
 
     const auth = (input.authorizationHeader ?? "").trim();
-    if (!auth) return false;
+    if (!auth) return null;
 
     const bearer = /^Bearer\s+(.+)$/i.exec(auth);
-    if (bearer?.[1] && this.constantEquals(bearer[1].trim())) return true;
+    if (bearer?.[1]) return bearer[1].trim();
 
     const basic = /^Basic\s+(.+)$/i.exec(auth);
     if (basic?.[1]) {
@@ -374,12 +442,77 @@ export class PanelAdminAuthGuard {
         const decoded = Buffer.from(basic[1].trim(), "base64").toString("utf8");
         const colonIdx = decoded.indexOf(":");
         const password = colonIdx >= 0 ? decoded.slice(colonIdx + 1) : decoded;
-        if (password && this.constantEquals(password)) return true;
+        return password || null;
       } catch {
-        return false;
+        return null;
+      }
+    }
+    return null;
+  }
+
+  authenticate(input: {
+    readonly authorizationHeader?: string | undefined;
+    readonly adminTokenHeader?: string | undefined;
+  }): PanelAuthCheckResult {
+    if (!this.enabled) {
+      return {
+        ok: true,
+        principal: { actor: "local-dev", role: "admin", authKind: "open_dev" },
+      };
+    }
+
+    const candidate = this.extractCandidateToken(input);
+    if (!candidate) {
+      return {
+        ok: false,
+        status: 401,
+        error: "admin_unauthorized",
+        message: "Valid panel credential required",
+      };
+    }
+
+    for (const acc of this.accounts) {
+      if (this.constantEquals(candidate, acc.token)) {
+        return {
+          ok: true,
+          principal: { actor: acc.actor, role: acc.role, authKind: "panel_token" },
+        };
       }
     }
 
-    return false;
+    return {
+      ok: false,
+      status: 401,
+      error: "admin_unauthorized",
+      message: "Panel credential unrecognized",
+    };
+  }
+
+  authorize(
+    input: {
+      readonly authorizationHeader?: string | undefined;
+      readonly adminTokenHeader?: string | undefined;
+    },
+    requiredRole: PanelRole,
+  ): PanelAuthCheckResult {
+    const auth = this.authenticate(input);
+    if (!auth.ok) return auth;
+    if (PANEL_ROLE_RANK[auth.principal.role] < PANEL_ROLE_RANK[requiredRole]) {
+      return {
+        ok: false,
+        status: 403,
+        error: "panel_role_forbidden",
+        message: `Panel role '${auth.principal.role}' lacks required permission '${requiredRole}'`,
+      };
+    }
+    return auth;
+  }
+
+  /** Backwards-compatible boolean check (requires at least `viewer`). */
+  verify(input: {
+    readonly authorizationHeader?: string | undefined;
+    readonly adminTokenHeader?: string | undefined;
+  }): boolean {
+    return this.authenticate(input).ok;
   }
 }

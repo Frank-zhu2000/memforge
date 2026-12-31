@@ -1,4 +1,5 @@
 import type {
+  AdminAuditAction,
   AdminAuditLogRow,
   AtifLedgerTable,
   AtifTrajectoryRow,
@@ -6,6 +7,16 @@ import type {
   DecisionGateLogRow,
   ExternalRewardEventRow,
 } from "@memforge/contracts";
+
+export interface AdminAuditQueryOptions {
+  readonly domainId?: string;
+  readonly action?: AdminAuditAction;
+  readonly actor?: string;
+  readonly sinceIso?: string;
+  readonly untilIso?: string;
+  readonly limit?: number;
+  readonly offset?: number;
+}
 
 export interface LedgerRowByTable {
   readonly atif_trajectories: AtifTrajectoryRow;
@@ -27,6 +38,7 @@ export interface LedgerSink {
   readonly kind: "clickhouse" | "jsonl" | "memory";
   ensureSchema?(ddlSql: string): Promise<void>;
   enqueue<T extends AtifLedgerTable>(table: T, row: LedgerRowByTable[T]): void;
+  queryAdminAuditLogs?(opts: AdminAuditQueryOptions): Promise<readonly AdminAuditLogRow[]>;
   flush(): Promise<void>;
   close(): Promise<void>;
   stats(): LedgerSinkStats;

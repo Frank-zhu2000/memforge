@@ -49,7 +49,7 @@ import {
 import { buildTraceparent, OtlpSpanExporter, ProxyMetricsRegistry } from "./metrics.js";
 import { RefineJobQueue } from "./refine-queue.js";
 import { ProxyRoutingTable, type RolloutStage } from "./routing.js";
-import { DomainRateLimiter, PanelAdminAuthGuard, TenantAuthGuard } from "./security.js";
+import { DomainRateLimiter, PanelAdminAuthGuard, TenantAuthGuard, type PanelPrincipal, type PanelRole } from "./security.js";
 import { parseUpstreamResponse } from "./sse-parser.js";
 
 export interface MemForgeProxyConfig {
@@ -429,23 +429,39 @@ export function createMemForgeProxyApp(config: MemForgeProxyConfig): Hono {
     });
   });
 
-  // Isolated Control Plane administrator guard for `/panel` & `/api/panel/*`
-  const panelGuardMiddleware = async (c: Context, next: () => Promise<void>): Promise<Response | void> => {
-    const ok = adminAuthGuard.verify({
-      authorizationHeader: c.req.header("authorization"),
-      adminTokenHeader: c.req.header("x-memforge-admin-token"),
-    });
-    if (!ok) {
-      metrics.recordAuthReject("panel_admin_unauthorized");
-      c.header("WWW-Authenticate", 'Basic realm="MemForge Control Panel"');
-      if (c.req.path.startsWith("/api/")) {
-        return c.json(
-          { error: "admin_unauthorized", message: "Valid panel administrator credential required" },
-          401,
-        );
-      }
-      return c.text("Administrator authentication required", 401);
+  // Isolated Control Plane 3-Tier RBAC guard for `/panel` & `/api/panel/*`
+  const panelPrincipals = new WeakMap<Request, PanelPrincipal>();
+  const resolveRequiredPanelRole = (method: string, pathname: string): PanelRole => {
+    if (method === "GET" || method === "HEAD") return "viewer";
+    if (
+      pathname.startsWith("/api/panel/posttrain/") ||
+      pathname.startsWith("/api/panel/golden/")
+    ) {
+      return "approver";
     }
+    return "admin";
+  };
+
+  const panelGuardMiddleware = async (c: Context, next: () => Promise<void>): Promise<Response | void> => {
+    const requiredRole = resolveRequiredPanelRole(c.req.method, c.req.path);
+    const check = adminAuthGuard.authorize(
+      {
+        authorizationHeader: c.req.header("authorization"),
+        adminTokenHeader: c.req.header("x-memforge-admin-token"),
+      },
+      requiredRole,
+    );
+    if (!check.ok) {
+      metrics.recordAuthReject(check.error);
+      if (check.status === 401) {
+        c.header("WWW-Authenticate", 'Basic realm="MemForge Control Panel"');
+      }
+      if (c.req.path.startsWith("/api/")) {
+        return c.json({ error: check.error, message: check.message, required_role: requiredRole }, check.status);
+      }
+      return c.text(check.message, check.status);
+    }
+    panelPrincipals.set(c.req.raw, check.principal);
     await next();
   };
   app.use("/panel", panelGuardMiddleware);
@@ -461,6 +477,8 @@ export function createMemForgeProxyApp(config: MemForgeProxyConfig): Hono {
     skillRegistry,
     eventHub,
     auditRecorder,
+    resolvePanelPrincipal: (c) =>
+      panelPrincipals.get(c.req.raw) ?? { actor: "local-dev", role: "admin" },
     stateBackendKind: stateStore?.kind ?? "memory",
     listLoraRoutes: () => routingTable.listRoutes(),
     listAsyncJobs: () => refineQueue.listJobs() as unknown as readonly Record<string, unknown>[],

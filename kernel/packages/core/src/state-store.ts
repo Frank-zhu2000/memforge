@@ -39,6 +39,8 @@ export interface SharedStateStore {
     readonly limit: number;
     readonly nowMs?: number;
   }): Promise<SlidingWindowResult>;
+  publish(channel: string, message: string): Promise<number>;
+  subscribe(channel: string, listener: (message: string) => void): Promise<() => Promise<void>>;
   close(): Promise<void>;
 }
 
@@ -49,6 +51,7 @@ export class InMemorySharedStateStore implements SharedStateStore {
   private readonly kv = new Map<string, { value: string; expiresAtMs: number | null }>();
   private readonly hashes = new Map<string, Map<string, string>>();
   private readonly windows = new Map<string, number[]>();
+  private readonly channels = new Map<string, Set<(message: string) => void>>();
 
   constructor(keyPrefix = "memforge") {
     this.keyPrefix = keyPrefix.replace(/:+$/, "") || "memforge";
@@ -154,8 +157,38 @@ export class InMemorySharedStateStore implements SharedStateStore {
     return { allowed: true, count: arr.length, retryAfterSec: 0 };
   }
 
+  async publish(channel: string, message: string): Promise<number> {
+    const fk = this.fullKey(`pub:${channel}`);
+    const subs = this.channels.get(fk);
+    if (!subs || subs.size === 0) return 0;
+    let delivered = 0;
+    for (const listener of subs) {
+      try {
+        listener(message);
+        delivered += 1;
+      } catch {
+        // Isolate subscriber callback errors
+      }
+    }
+    return delivered;
+  }
+
+  async subscribe(channel: string, listener: (message: string) => void): Promise<() => Promise<void>> {
+    const fk = this.fullKey(`pub:${channel}`);
+    let subs = this.channels.get(fk);
+    if (!subs) {
+      subs = new Set();
+      this.channels.set(fk, subs);
+    }
+    subs.add(listener);
+    return async () => {
+      subs?.delete(listener);
+      if (subs && subs.size === 0) this.channels.delete(fk);
+    };
+  }
+
   async close(): Promise<void> {
-    // Nothing to close in memory mode
+    this.channels.clear();
   }
 }
 
@@ -404,20 +437,24 @@ function parseRedisUrl(rawUrl: string): { host: string; port: number; password?:
 
 /**
  * Production multi-replica Redis/FalkorDB SharedStateStore.
- * Uses standard RESP2 commands + atomic `SET NX PX` locks + sorted-set sliding windows.
+ * Uses standard RESP2 commands + atomic `SET NX PX` locks + sorted-set sliding windows
+ * + dedicated RESP2 TCP Pub/Sub connections for cross-replica real-time event fan-out.
  */
 export class RedisSharedStateStore implements SharedStateStore {
   readonly kind: SharedStateBackendKind = "redis";
   readonly keyPrefix: string;
+  private readonly parsedCfg: { host: string; port: number; password?: string; db?: number; timeoutMs: number };
   private readonly conn: Resp2Connection;
+  private readonly subClosers = new Set<() => Promise<void>>();
 
   constructor(cfg: RedisStateStoreConfig) {
     const parsed = parseRedisUrl(cfg.url);
     this.keyPrefix = (cfg.keyPrefix ?? "memforge").replace(/:+$/, "") || "memforge";
-    this.conn = new Resp2Connection({
+    this.parsedCfg = {
       ...parsed,
       timeoutMs: Math.max(500, cfg.timeoutMs ?? 5_000),
-    });
+    };
+    this.conn = new Resp2Connection(this.parsedCfg);
   }
 
   private fullKey(k: string): string {
@@ -552,7 +589,111 @@ export class RedisSharedStateStore implements SharedStateStore {
     return { allowed: true, count: 1, retryAfterSec: 0 };
   }
 
+  async publish(channel: string, message: string): Promise<number> {
+    const res = await this.conn.command(["PUBLISH", this.fullKey(`pub:${channel}`), message]);
+    return typeof res === "number" ? res : 0;
+  }
+
+  async subscribe(channel: string, listener: (message: string) => void): Promise<() => Promise<void>> {
+    const fullChan = this.fullKey(`pub:${channel}`);
+    const sock = net.createConnection({ host: this.parsedCfg.host, port: this.parsedCfg.port });
+    let rxBuf: Buffer = Buffer.alloc(0);
+    let closed = false;
+
+    const cleanup = async (): Promise<void> => {
+      if (closed) return;
+      closed = true;
+      this.subClosers.delete(cleanup);
+      if (!sock.destroyed) {
+        try {
+          sock.write(encodeRespCommand(["UNSUBSCRIBE", fullChan]));
+        } catch {
+          // ignore
+        }
+        sock.end();
+        sock.destroy();
+      }
+    };
+    this.subClosers.add(cleanup);
+
+    await new Promise<void>((resolve, reject) => {
+      let subscribed = false;
+      const timer = setTimeout(() => {
+        if (!subscribed) {
+          void cleanup();
+          reject(new Error(`Redis SUBSCRIBE timeout (${this.parsedCfg.host}:${this.parsedCfg.port})`));
+        }
+      }, this.parsedCfg.timeoutMs);
+      timer.unref();
+
+      const processFrames = (): void => {
+        let offset = 0;
+        while (offset < rxBuf.length) {
+          const frame = parseRespFrame(rxBuf, offset);
+          if (!frame.complete) break;
+          offset = frame.nextOffset;
+          if (frame.error) {
+            if (!subscribed) {
+              clearTimeout(timer);
+              void cleanup();
+              reject(frame.error);
+              return;
+            }
+            continue;
+          }
+          const val = frame.value;
+          if (Array.isArray(val) && val.length >= 3) {
+            const kind = typeof val[0] === "string" ? val[0].toLowerCase() : "";
+            if (kind === "subscribe" && !subscribed) {
+              subscribed = true;
+              clearTimeout(timer);
+              resolve();
+            } else if (kind === "message" && typeof val[2] === "string") {
+              try {
+                listener(val[2]);
+              } catch {
+                // Isolate listener failures
+              }
+            }
+          }
+        }
+        if (offset > 0) {
+          rxBuf = offset >= rxBuf.length ? Buffer.alloc(0) : rxBuf.subarray(offset);
+        }
+      };
+
+      sock.on("data", (chunk: Buffer) => {
+        rxBuf = rxBuf.length === 0 ? chunk : Buffer.concat([rxBuf, chunk]);
+        processFrames();
+      });
+      sock.on("error", (err: Error) => {
+        if (!subscribed) {
+          clearTimeout(timer);
+          void cleanup();
+          reject(err);
+        }
+      });
+      sock.on("close", () => {
+        closed = true;
+        this.subClosers.delete(cleanup);
+      });
+      sock.once("connect", () => {
+        sock.setNoDelay(true);
+        if (this.parsedCfg.password) {
+          sock.write(encodeRespCommand(["AUTH", this.parsedCfg.password]));
+        }
+        if (this.parsedCfg.db && this.parsedCfg.db > 0) {
+          sock.write(encodeRespCommand(["SELECT", String(this.parsedCfg.db)]));
+        }
+        sock.write(encodeRespCommand(["SUBSCRIBE", fullChan]));
+      });
+    });
+
+    return cleanup;
+  }
+
   async close(): Promise<void> {
+    await Promise.allSettled([...this.subClosers].map((fn) => fn()));
     await this.conn.close();
   }
 }
