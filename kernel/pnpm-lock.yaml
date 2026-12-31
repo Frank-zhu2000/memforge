@@ -159,6 +159,8 @@ importers:
         specifier: ^4.7.10
         version: 4.13.28
 
+  packages/sdk: {}
+
 packages:
 
   '@clickhouse/client@1.26.0':

@@ -28,6 +28,7 @@ from . import resolve_repo_root
 from .eval_gate import CandidateInvalidationSpec, CloneSandboxEvalGate, EvalGateInput
 from .feedback import TraceFeedbackProcessor, TraceFeedbackRequest
 from .graph_store import FalkorDBCloneBridge, InMemoryBiTemporalGraphStore
+from .hygiene import MemoryHygieneEngine, hygiene_report_to_dict
 from .llm_judge import BlindEvalJudgeClient, build_judge_client_from_env
 from .pack_loader import OntologyPackRegistry
 from .semantic import EmbeddingProvider, RerankProvider, build_semantic_clients_from_env
@@ -83,6 +84,15 @@ class EvalGateHttpPayload(BaseModel):
     candidate_model: str | None = None
     baseline_model: str | None = None
     sample_limit: int | None = Field(default=None, ge=1, le=200)
+
+
+class HygieneHttpPayload(BaseModel):
+    dry_run: bool = True
+    stale_days: int = Field(default=90, ge=1, le=3650)
+    max_stale_proof_count: int = Field(default=1, ge=0, le=100)
+    max_stale_feedback_weight: float = Field(default=0.55, ge=0.0, le=1.0)
+    dedup_threshold: float = Field(default=0.8, ge=0.5, le=1.0)
+    as_of: datetime | None = None
 
 
 def create_ontology_rsi_app(
@@ -146,6 +156,7 @@ def create_ontology_rsi_app(
             edge_class_by_domain=current_edge_classes(),
         )
     feedback_processor = TraceFeedbackProcessor(graph_store)
+    hygiene_engine = MemoryHygieneEngine(graph_store, falkordb_bridge=resolved_falkor)
 
     eval_gate = CloneSandboxEvalGate(
         registry=registry,
@@ -405,6 +416,21 @@ def create_ontology_rsi_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
         return asdict(report)
+
+    @app.post("/v1/domains/{domain_id}/hygiene")
+    def run_domain_hygiene(domain_id: str, payload: HygieneHttpPayload) -> dict[str, Any]:
+        if not registry.has(domain_id):
+            raise HTTPException(status_code=403, detail=f"Unknown domain_id '{domain_id}'")
+        report = hygiene_engine.run(
+            domain_id=domain_id,
+            as_of=payload.as_of,
+            dry_run=payload.dry_run,
+            stale_days=payload.stale_days,
+            max_stale_proof_count=payload.max_stale_proof_count,
+            max_stale_feedback_weight=payload.max_stale_feedback_weight,
+            dedup_threshold=payload.dedup_threshold,
+        )
+        return hygiene_report_to_dict(report)
 
     return app
 

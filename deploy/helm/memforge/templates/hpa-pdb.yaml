@@ -1,0 +1,67 @@
+{{- if .Values.kernel.hpa.enabled }}
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: {{ .Release.Name }}-kernel-proxy
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: {{ .Release.Name }}-kernel-proxy
+  minReplicas: {{ .Values.kernel.hpa.minReplicas }}
+  maxReplicas: {{ .Values.kernel.hpa.maxReplicas }}
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: {{ .Values.kernel.hpa.targetCPUUtilizationPercentage }}
+{{- end }}
+---
+{{- if .Values.kernel.pdb.enabled }}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ .Release.Name }}-kernel-proxy
+spec:
+  minAvailable: {{ .Values.kernel.pdb.minAvailable }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: memforge-kernel
+      app.kubernetes.io/instance: {{ .Release.Name }}
+{{- end }}
+---
+{{- if .Values.ontologyRsi.hpa.enabled }}
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: {{ .Release.Name }}-ontology-rsi
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: {{ .Release.Name }}-ontology-rsi
+  minReplicas: {{ .Values.ontologyRsi.hpa.minReplicas }}
+  maxReplicas: {{ .Values.ontologyRsi.hpa.maxReplicas }}
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: {{ .Values.ontologyRsi.hpa.targetCPUUtilizationPercentage }}
+{{- end }}
+---
+{{- if .Values.ontologyRsi.pdb.enabled }}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ .Release.Name }}-ontology-rsi
+spec:
+  minAvailable: {{ .Values.ontologyRsi.pdb.minAvailable }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: memforge-ontology-rsi
+      app.kubernetes.io/instance: {{ .Release.Name }}
+{{- end }}

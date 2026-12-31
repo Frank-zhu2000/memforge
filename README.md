@@ -12,8 +12,8 @@
 
 | 子系统 | 技术栈 | 核心已落地能力 |
 | :--- | :--- | :--- |
-| **`kernel/`**（10 个 TS Workspace 包） | TypeScript / Node 22 / Hono / Zod | • OpenAI / Anthropic 透明代理 + **46 基础规则 + 领域扩展 PII 前置防线**（422 硬阻断 + 脱敏）<br>• ClickHouse 24.8 / JSONL WAL 双模 **ATIF 4 表不可变账本** + `extraction-gate` 影子开关<br>• **多副本无状态 Redis 共享状态层**（零依赖 RESP2 客户端：`MEMFORGE_REDIS_URL`，跨副本共享 CAS 资产、L0–L3 记忆、LoRA 路由、分布式 RPM 限流与异步 `/refine` 任务状态）<br>• **L0–L3 分层记忆（4 级 ACL）** + Skill 库 + CAS 乐观锁与秒级回滚 + `hs-decide` / TypeSafe `jev` 决策门<br>• **Domain Pack 运行时零停机原子热重载**（`POST /api/panel/domains/reload` 联动 `ontology-rsi`，先全量校验正则/Schema 后切换，失败零破坏回滚）<br>• **L0→L1 自主提炼与零手工 `delta_ops` 精炼** + **异步 `/refine` 队列（`202 Accepted` + 跨副本按域+页互斥锁）**<br>• **内→外飞轮全自动熔断守护**（滑窗负反馈 / 大促突变 → 瞬切 `0%` → vLLM 卸载 → 自动投递 `/refine`）<br>• **多租户强鉴权（API Key + HS256 JWT）** + **`/panel` 独立管理员鉴权** + **Prometheus Histogram（P50/P95/P99）+ LoRA 降本 ROI 指标 + OTLP/HTTP Span 导出 + 8 面板 Grafana 看板**<br>• `/v3/tools/*` 统一工具网关（外置 `.codegraph/` Rust CLI 直连与降级 / Wiki / Ontology-RSI / 只读 HTTP 业务适配器与 30s 熔断器）<br>• **标准 MCP Server（`@memforge/mcp`）**：零依赖 JSON-RPC 2.0 `stdio` 桥接 7 个领域无关记忆/图谱/精炼工具<br>• 响应式 **`/panel` 运维控制台**（5 维双盲逐题 Diff 弹窗 + Judge 评分条 + CAS 版本时间线 + Golden Case 审核 + 异步任务看板） |
-| **`services/ontology-rsi/`** | Python 3.11 / FastAPI / FalkorDB OSS | • **双时序证据边**（`valid_at/invalid_at` + `created_at/expired_at` + `proof_count` + `feedback_weight` 幂等更新）<br>• **FalkorDB 原生 HNSW 向量索引 + 库内双时序 Cypher 下推 + 无状态冷启动全量恢复**（去单机快照依赖）<br>• **混合语义检索 + 原生重排**（支持百炼 `text-embedding-v3` + `qwen3-rerank` 及标准 `/embeddings`、`/rerank`）<br>• **毫秒级 `GRAPH.COPY` 克隆沙箱** + **双层双盲评测闸门**（不可绕过的 Layer-1 确定性硬门禁 + Layer-2 `LLM-as-a-Judge`） |
+| **`kernel/`**（11 个 TS Workspace 包） | TypeScript / Node 22 / Hono / Zod | • OpenAI / Anthropic 透明代理 + **46 基础规则 + 领域扩展 PII 前置防线**（422 硬阻断 + 脱敏）<br>• ClickHouse 24.8 / JSONL WAL 双模 **ATIF 4 表不可变账本** + `extraction-gate` 影子开关<br>• **多副本无状态 Redis 共享状态层**（零依赖 RESP2 客户端：`MEMFORGE_REDIS_URL`，跨副本共享 CAS 资产、L0–L3 记忆、LoRA 路由、分布式 RPM 限流与异步 `/refine` 任务状态）<br>• **L0–L3 分层记忆（4 级 ACL）** + Skill 库 + CAS 乐观锁与秒级回滚 + `hs-decide` / TypeSafe `jev` 决策门<br>• **Domain Pack 运行时零停机原子热重载**（`POST /api/panel/domains/reload` 联动 `ontology-rsi`，先全量校验正则/Schema 后切换，失败零破坏回滚）<br>• **L0→L1 自主提炼与零手工 `delta_ops` 精炼** + **异步 `/refine` 队列（`202 Accepted` + 跨副本按域+页互斥锁）**<br>• **内→外飞轮全自动熔断守护**（滑窗负反馈 / 大促突变 → 瞬切 `0%` → vLLM 卸载 → 自动投递 `/refine`）<br>• **多租户强鉴权（API Key + HS256 JWT）** + **`/panel` 独立管理员鉴权** + **Prometheus Histogram（P50/P95/P99）+ LoRA 降本 ROI 指标 + OTLP/HTTP Span 导出 + 8 面板 Grafana 看板**<br>• `/v3/tools/*` 统一工具网关（外置 `.codegraph/` Rust CLI 直连与降级 / Wiki / Ontology-RSI / 只读 HTTP 业务适配器与 30s 熔断器）<br>• **标准 MCP Server（`@memforge/mcp`）** 与 **零依赖 TS 业务 SDK（`@memforge/sdk`）**（含 OpenAI/Vercel AI 3 行接入 `fetch` 包装器）<br>• 响应式 **`/panel` 运维控制台**（5 维双盲逐题 Diff 弹窗 + Judge 评分条 + CAS 版本时间线 + Golden Case 审核 + 异步任务看板） |
+| **`services/ontology-rsi/`** | Python 3.11 / FastAPI / FalkorDB OSS | • **双时序证据边**（`valid_at/invalid_at` + `created_at/expired_at` + `proof_count` + `feedback_weight` 幂等更新）<br>• **FalkorDB 原生 HNSW 向量索引 + 库内双时序 Cypher 下推 + 无状态冷启动全量恢复**（去单机快照依赖）<br>• **混合语义检索 + 原生重排**（支持百炼 `text-embedding-v3` + `qwen3-rerank` 及标准 `/embeddings`、`/rerank`）<br>• **毫秒级 `GRAPH.COPY` 克隆沙箱** + **双层双盲评测闸门**（不可绕过的 Layer-1 确定性硬门禁 + Layer-2 `LLM-as-a-Judge`）<br>• **图谱记忆保洁与冲突治理（`POST /v1/domains/{id}/hygiene`）**：低证据陈旧边软衰减保历史、相似实体聚类去重、矛盾边冲突提案 |
 | **`plugins/posttrain-plugin/`**（完全解耦） | Python 3.11 / Pydantic / `memforge-pt` | • **5 阶段审批闭环**：Prepare（直连 ClickHouse SQL JOIN / JSONL + `as_of` 防穿越 + SHA-256 冻结）→ 原生审批 → Train → Blind-Eval → Rollout/Rollback<br>• **4 种可插拔 `TrainerBackend`**：`dry_run`、`ms_swift`、`llama_factory`、`unsloth`（支持 `local_gpu` / 原生 `~/.ssh/config` `ssh_gpu` / K8s `kueue`）<br>• **vLLM 动态 LoRA 热加载/卸载**（正向“先加载再切流”，回滚“先切 0% 再卸载”）<br>• **评测集持续回灌**：`harvest-golden` 从 ClickHouse/WAL 提取高价值人工纠偏坏例，审批后增量追加 `eval_golden_seed.jsonl` |
 
 ---
@@ -48,13 +48,16 @@ memforge/
 │   ├── Dockerfile.kernel                    # Node 22 Alpine 多阶段镜像
 │   ├── Dockerfile.ontology                  # Python 3.11 + uv + FalkorDB 多阶段镜像
 │   ├── grafana-dashboard.json               # Prometheus + Grafana 8 面板观测与 ROI 看板模板
+│   ├── prometheus-alerts.yaml               # Prometheus / Alertmanager 5 条核心告警规则
+│   ├── helm/memforge/                       # Kubernetes Helm Chart（双副本 HA、HPA/PDB、ServiceMonitor、Kueue Job）
 │   └── init-clickhouse.sh                   # ClickHouse 目标库自动建表初始化脚本
 ├── docs/
 │   ├── architecture/ARCHITECTURE.md         # 终版融合架构、模块分工与矢量架构图
 │   └── specs/                               # Domain Pack 6 件套契约 & RSI 账本与闸门规范
 ├── shared/contracts/                        # JSON Schema / ClickHouse 4 表 DDL / 双时序证据边契约
 ├── domain-packs/                            # pack-ecommerce / pack-engineering / pack-sre 声明式领域包
-├── kernel/                                  # 主控中台 10 包（contracts/domain-pack/pii-defense/ledger/decision/core/knowledge/panel/proxy/mcp）
+├── kernel/                                  # 主控中台 11 包（含 @memforge/mcp 与零依赖 @memforge/sdk）
+├── sdk/python/                              # 零依赖 Python 业务接入 SDK（memforge_sdk + 硬信号回调）
 ├── services/ontology-rsi/                   # 双时序本体、混合语义重排、FalkorDB 沙箱与双盲评测闸门
 ├── plugins/posttrain-plugin/                # 独立解耦的内飞轮后训练插件（ms-swift / LLaMA-Factory / Unsloth + vLLM）
 └── scripts/                                 # validate_packs / e2e_full_platform / live_provider_smoke / stress_test_persistence / dev_start
@@ -123,6 +126,16 @@ uv run scripts/stress_test_persistence.py --clickhouse-url http://127.0.0.1:1812
     }
   }
 }
+```
+
+### 5. 零依赖 Python / TypeScript 业务 SDK（3 行接入）
+
+```python
+from memforge_sdk import MemForgeClient, MemForgeRewardCallback
+
+mf = MemForgeClient(proxy_url="http://127.0.0.1:8787", default_domain_id="ecommerce", default_role_id="document_auditor")
+res = mf.chat_completions({"model": "qwen-plus", "messages": [{"role": "user", "content": "核验专票单据"}]})
+MemForgeRewardCallback(mf, default_signal_id="audit_human_review_match").on_verification_result(passed=True, trace_id=res.trace_id)
 ```
 
 ---

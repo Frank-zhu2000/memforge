@@ -16,6 +16,7 @@ export default defineConfig({
       "@memforge/panel": path.join(packagesDir, "panel/src/index.ts"),
       "@memforge/proxy": path.join(packagesDir, "proxy/src/index.ts"),
       "@memforge/mcp": path.join(packagesDir, "mcp/src/index.ts"),
+      "@memforge/sdk": path.join(packagesDir, "sdk/src/index.ts"),
     },
   },
   test: {

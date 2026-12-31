@@ -1,0 +1,31 @@
+{{- if .Values.kueuePostTrain.enabled }}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ .Release.Name }}-posttrain-{{ .Values.kueuePostTrain.runId }}
+  labels:
+    kueue.x-k8s.io/queue-name: {{ .Values.kueuePostTrain.queueName | quote }}
+    app.kubernetes.io/name: memforge-posttrain
+spec:
+  suspend: true
+  backoffLimit: 1
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: posttrain-worker
+          image: {{ .Values.kueuePostTrain.image | quote }}
+          command:
+            - memforge-pt
+            - train
+            - --run-id
+            - {{ .Values.kueuePostTrain.runId | quote }}
+            - --backend
+            - {{ .Values.kueuePostTrain.trainerBackend | quote }}
+          env:
+            - name: MEMFORGE_CLICKHOUSE_URL
+              value: {{ .Values.dependencies.clickhouseUrl | quote }}
+          resources:
+            limits:
+              nvidia.com/gpu: {{ .Values.kueuePostTrain.gpuCount }}
+{{- end }}

@@ -1,0 +1,16 @@
+{
+  "name": "@memforge/sdk",
+  "version": "0.1.0",
+  "description": "Zero-dependency TypeScript client SDK for MemForge Proxy, L0-L3 Memory, Bi-Temporal Ontology, Hard Reward attribution, and OpenAI/Agent fetch wrapping",
+  "type": "module",
+  "license": "MIT",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -b"
+  }
+}
