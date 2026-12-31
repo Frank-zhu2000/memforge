@@ -6,6 +6,11 @@ on:
     tags: ["v*"]
   pull_request:
     branches: [main]
+    paths-ignore:
+      - "**/*.md"
+      - "docs/**"
+      - "LICENSE"
+      - ".gitignore"
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -15,11 +20,13 @@ jobs:
   contracts-and-redline:
     name: Contracts & Zero-Hardcode Red-Line
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
         with:
           python-version: "3.11"
+          enable-cache: true
       - name: Validate shared contracts & Domain Packs
         run: uv run scripts/validate_packs.py
       - name: Zero-Hardcode Red-Line Scan across Core Runtimes & SDKs
@@ -47,6 +54,7 @@ jobs:
   kernel-ts:
     name: Kernel TypeScript Build & Vitest
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -67,11 +75,13 @@ jobs:
   python-services:
     name: Ontology-RSI & PostTrain Pytest
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
         with:
           python-version: "3.11"
+          enable-cache: true
       - name: Test services/ontology-rsi
         working-directory: services/ontology-rsi
         run: |
@@ -90,6 +100,7 @@ jobs:
   e2e-and-persistence:
     name: Full-Platform E2E + ClickHouse & FalkorDB Persistence
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     needs: [contracts-and-redline, kernel-ts, python-services]
     services:
       clickhouse:
@@ -128,6 +139,7 @@ jobs:
       - uses: astral-sh/setup-uv@v5
         with:
           python-version: "3.11"
+          enable-cache: true
       - name: Install dependencies & build kernel
         run: |
           (cd kernel && pnpm install --frozen-lockfile && pnpm typecheck)
@@ -163,10 +175,15 @@ jobs:
   docker-build-and-publish:
     name: Docker Buildx Verify & GHCR Release
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     needs: [contracts-and-redline, kernel-ts, python-services]
+    # Run Docker build + Trivy verify on PRs and v* release tags; skip redundant rebuild on main merge commit.
+    if: github.event_name == 'pull_request' || startsWith(github.ref, 'refs/tags/v')
     permissions:
       contents: read
       packages: write
+    env:
+      DOCKER_BUILD_RECORD_UPLOAD: "false"
     steps:
       - uses: actions/checkout@v4
       - name: Resolve lowercase GHCR owner & OCI-safe image tag
@@ -196,7 +213,7 @@ jobs:
           push: false
           tags: ghcr.io/${{ env.OWNER_LC }}/memforge-kernel:scan-${{ env.IMAGE_TAG }}
           cache-from: type=gha,scope=kernel
-          cache-to: type=gha,mode=max,scope=kernel
+          cache-to: type=gha,mode=min,scope=kernel
       - name: Build Ontology-RSI Image (amd64 local load for Trivy scan)
         uses: docker/build-push-action@v6
         with:
@@ -207,7 +224,7 @@ jobs:
           push: false
           tags: ghcr.io/${{ env.OWNER_LC }}/memforge-ontology-rsi:scan-${{ env.IMAGE_TAG }}
           cache-from: type=gha,scope=ontology
-          cache-to: type=gha,mode=max,scope=ontology
+          cache-to: type=gha,mode=min,scope=ontology
       - name: Trivy Vulnerability Scan — Kernel Proxy Image
         uses: aquasecurity/trivy-action@0.28.0
         with:
@@ -236,7 +253,7 @@ jobs:
             ghcr.io/${{ env.OWNER_LC }}/memforge-kernel:${{ env.IMAGE_TAG }}
             ghcr.io/${{ env.OWNER_LC }}/memforge-kernel:latest
           cache-from: type=gha,scope=kernel
-          cache-to: type=gha,mode=max,scope=kernel
+          cache-to: type=gha,mode=min,scope=kernel
       - name: Publish Multi-Arch Ontology-RSI Image to GHCR (v* tags only)
         if: startsWith(github.ref, 'refs/tags/v')
         uses: docker/build-push-action@v6
@@ -249,4 +266,4 @@ jobs:
             ghcr.io/${{ env.OWNER_LC }}/memforge-ontology-rsi:${{ env.IMAGE_TAG }}
             ghcr.io/${{ env.OWNER_LC }}/memforge-ontology-rsi:latest
           cache-from: type=gha,scope=ontology
-          cache-to: type=gha,mode=max,scope=ontology
+          cache-to: type=gha,mode=min,scope=ontology
