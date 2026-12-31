@@ -14,7 +14,7 @@ COPY kernel/packages ./kernel/packages
 WORKDIR /workspace/kernel
 RUN pnpm install --frozen-lockfile && \
     pnpm typecheck && \
-    pnpm prune --prod && \
+    pnpm install --prod --frozen-lockfile && \
     node -e "import('./packages/proxy/dist/index.js').then((m) => { if (typeof m.createMemForgeProxyApp !== 'function') process.exit(1); })"
 
 FROM node:22-alpine AS runtime
