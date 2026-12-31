@@ -26,7 +26,7 @@ import {
   KnowledgeToolGateway,
   ToolGatewayError,
 } from "@memforge/knowledge";
-import { mountMemoryPanelRoutes } from "@memforge/panel";
+import { AdminAuditRecorder, mountMemoryPanelRoutes, PanelEventHub } from "@memforge/panel";
 import {
   evaluateJevGate,
   type DecisionImageAsset,
@@ -77,6 +77,8 @@ export interface MemForgeProxyConfig {
   readonly metrics?: ProxyMetricsRegistry;
   readonly otlpExporter?: OtlpSpanExporter;
   readonly refineQueue?: RefineJobQueue;
+  readonly eventHub?: PanelEventHub;
+  readonly auditRecorder?: AdminAuditRecorder;
   readonly circuitBreaker?: LoraFallbackCircuitBreaker;
   readonly vllmUrl?: string;
   readonly vllmApiKey?: string;
@@ -236,8 +238,20 @@ export function createMemForgeProxyApp(config: MemForgeProxyConfig): Hono {
     config.rateLimiter ?? new DomainRateLimiter(0, stateStore ? { stateStore } : undefined);
   const metrics = config.metrics ?? new ProxyMetricsRegistry();
   const otlpExporter = config.otlpExporter ?? new OtlpSpanExporter();
+  const eventHub = config.eventHub ?? new PanelEventHub();
+  const auditRecorder =
+    config.auditRecorder ??
+    new AdminAuditRecorder({
+      ledger: config.ledger,
+      piiDefense: config.piiDefense,
+      eventHub,
+      ...(stateStore ? { stateStore } : {}),
+    });
   const refineQueue =
     config.refineQueue ?? new RefineJobQueue(stateStore ? { stateStore } : undefined);
+  refineQueue.setStatusListener((job) => {
+    eventHub.publish("refine_job", { ...job });
+  });
 
   const circuitBreaker =
     config.circuitBreaker ??
@@ -253,6 +267,20 @@ export function createMemForgeProxyApp(config: MemForgeProxyConfig): Hono {
       fetcher,
       onTrip: (ev) => {
         metrics.recordCircuitBreakerTrip(ev.domain_id, ev.slot_id);
+        eventHub.publish("circuit_breaker", { ...ev });
+        auditRecorder.record({
+          domainId: ev.domain_id,
+          action: "circuit_breaker_trip",
+          actor: "auto-circuit-breaker",
+          targetId: ev.slot_id,
+          outcome: "succeeded",
+          detail: {
+            reason: ev.reason,
+            target_model: ev.target_model,
+            vllm_unload_status: ev.vllm_unload_status,
+            refine_job_id: ev.refine_job_id,
+          },
+        });
         logger.warn("proxy.circuit_breaker_tripped", { ...ev });
       },
       enqueueRecoveryRefine: ({ domainId, slotId, reason, correctionText }) => {
@@ -431,6 +459,8 @@ export function createMemForgeProxyApp(config: MemForgeProxyConfig): Hono {
     casStore,
     memoryStore,
     skillRegistry,
+    eventHub,
+    auditRecorder,
     stateBackendKind: stateStore?.kind ?? "memory",
     listLoraRoutes: () => routingTable.listRoutes(),
     listAsyncJobs: () => refineQueue.listJobs() as unknown as readonly Record<string, unknown>[],
@@ -1051,6 +1081,18 @@ export function createMemForgeProxyApp(config: MemForgeProxyConfig): Hono {
         actor,
         reason,
       });
+      auditRecorder.record({
+        domainId: ctx.domainId,
+        action: "cas_rollback",
+        actor,
+        targetId: `${assetType}/${assetId}`,
+        outcome: "succeeded",
+        detail: {
+          rolled_back_from_version: result.rolledBackFrom.version,
+          restored_active_version: result.restoredActive.version,
+          reason,
+        },
+      });
       return c.json({
         domain_id: ctx.domainId,
         asset_id: assetId,
@@ -1138,6 +1180,18 @@ export function createMemForgeProxyApp(config: MemForgeProxyConfig): Hono {
           // If v1 was the only active route, still record off-state cleanly
         }
       }
+      auditRecorder.record({
+        domainId: ctx.domainId,
+        action: "lora_route_rollback",
+        actor,
+        targetId: slotId,
+        approvalRef,
+        outcome: "succeeded",
+        detail: {
+          stage: "off",
+          reason: typeof rec.reason === "string" && rec.reason ? rec.reason : "lora_route_rollback",
+        },
+      });
       return c.json({
         domain_id: ctx.domainId,
         slot_id: slotId,
@@ -1203,6 +1257,22 @@ export function createMemForgeProxyApp(config: MemForgeProxyConfig): Hono {
       canaryPercent,
       ...(scenarioId ? { scenarioId } : {}),
       ...(roleId ? { roleId } : {}),
+    });
+
+    auditRecorder.record({
+      domainId: ctx.domainId,
+      action: "lora_route_update",
+      actor,
+      targetId: updated.slotId,
+      approvalRef,
+      outcome: "succeeded",
+      detail: {
+        lora_version: updated.loraVersion,
+        target_model: updated.targetModel,
+        stage: updated.stage,
+        canary_percent: updated.canaryPercent,
+        eval_run_id: evalRunId,
+      },
     });
 
     return c.json({

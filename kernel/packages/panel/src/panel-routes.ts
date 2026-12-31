@@ -3,6 +3,7 @@ import type { CasAssetStore, HierarchicalMemoryStore, SkillRegistry } from "@mem
 import type { DomainPackRegistry } from "@memforge/domain-pack";
 import type { AtifLedgerWriter } from "@memforge/ledger";
 import type { PiiDefenseEngine } from "@memforge/pii-defense";
+import { AdminAuditRecorder, formatSseFrame, PanelEventHub } from "./events.js";
 import { renderMemoryPanelHtml } from "./html.js";
 import {
   decideGoldenCandidateApproval,
@@ -31,11 +32,22 @@ export interface MemoryPanelDeps {
   readonly listAsyncJobs?: () => readonly Record<string, unknown>[];
   readonly listCircuitBreakerTrips?: () => readonly Record<string, unknown>[];
   readonly onReloadDomains?: () => Promise<Record<string, unknown>>;
+  readonly auditRecorder?: AdminAuditRecorder;
+  readonly eventHub?: PanelEventHub;
   readonly stateBackendKind?: string;
   readonly posttrainDir?: string;
 }
 
 export function mountMemoryPanelRoutes(app: Hono, deps: MemoryPanelDeps): void {
+  const eventHub = deps.eventHub ?? new PanelEventHub();
+  const auditRecorder =
+    deps.auditRecorder ??
+    new AdminAuditRecorder({
+      ledger: deps.ledger,
+      piiDefense: deps.piiDefense,
+      eventHub,
+    });
+
   app.get("/panel", (c) => {
     return c.html(renderMemoryPanelHtml());
   });
@@ -68,6 +80,101 @@ export function mountMemoryPanelRoutes(app: Hono, deps: MemoryPanelDeps): void {
       golden_candidates: listGoldenCandidates(deps.posttrainDir),
       async_jobs: deps.listAsyncJobs ? deps.listAsyncJobs() : [],
       circuit_breaker_trips: deps.listCircuitBreakerTrips ? deps.listCircuitBreakerTrips() : [],
+      audit_logs: auditRecorder.list({ limit: 50 }),
+    });
+  });
+
+  app.get("/api/panel/audit", (c) => {
+    const domainId = c.req.query("domain_id")?.trim() || undefined;
+    const action = c.req.query("action")?.trim() || undefined;
+    const limitRaw = Number(c.req.query("limit") ?? "50");
+    const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(200, Math.floor(limitRaw)) : 50;
+    const events = auditRecorder.list({
+      ...(domainId ? { domainId } : {}),
+      ...(action ? { action } : {}),
+      limit,
+    });
+    return c.json({ events, total: events.length });
+  });
+
+  // Real-time Server-Sent Events (SSE) stream for circuit breaker, refine jobs, audit logs, and reloads
+  app.get("/api/panel/events", (c) => {
+    const encoder = new TextEncoder();
+    const lastEventIdRaw = Number(c.req.header("last-event-id") ?? c.req.query("last_event_id") ?? "0");
+    const signal = c.req.raw.signal;
+    let unsubscribe: (() => void) | null = null;
+    let heartbeat: ReturnType<typeof setInterval> | null = null;
+
+    const cleanup = (): void => {
+      if (heartbeat) {
+        clearInterval(heartbeat);
+        heartbeat = null;
+      }
+      if (unsubscribe) {
+        unsubscribe();
+        unsubscribe = null;
+      }
+    };
+
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        const send = (chunk: string): void => {
+          try {
+            controller.enqueue(encoder.encode(chunk));
+          } catch {
+            cleanup();
+          }
+        };
+
+        send(
+          formatSseFrame({
+            id: eventHub.latestEventId,
+            type: "connected",
+            timestamp: new Date().toISOString(),
+            data: {
+              state_backend: deps.stateBackendKind ?? "memory",
+              pack_generation: deps.registry.generation,
+              subscribers: eventHub.subscriberCount + 1,
+            },
+          }),
+        );
+
+        if (Number.isFinite(lastEventIdRaw) && lastEventIdRaw > 0) {
+          for (const missed of eventHub.replayAfter(lastEventIdRaw)) {
+            send(formatSseFrame(missed));
+          }
+        }
+
+        unsubscribe = eventHub.subscribe((ev) => {
+          send(formatSseFrame(ev));
+        });
+
+        heartbeat = setInterval(() => {
+          send(": keepalive\n\n");
+        }, 20_000);
+        heartbeat.unref();
+
+        signal?.addEventListener("abort", () => {
+          cleanup();
+          try {
+            controller.close();
+          } catch {
+            // Stream already closed
+          }
+        });
+      },
+      cancel() {
+        cleanup();
+      },
+    });
+
+    return new Response(stream, {
+      status: 200,
+      headers: {
+        "Content-Type": "text/event-stream; charset=utf-8",
+        "Cache-Control": "no-cache, no-transform",
+        Connection: "keep-alive",
+      },
     });
   });
 
@@ -78,14 +185,38 @@ export function mountMemoryPanelRoutes(app: Hono, deps: MemoryPanelDeps): void {
         501,
       );
     }
+    const actor = c.req.header("x-memforge-actor")?.trim() || "panel-admin";
     try {
       const report = await deps.onReloadDomains();
+      auditRecorder.record({
+        domainId: "global",
+        action: "domain_pack_reload",
+        actor,
+        targetId: "all-packs",
+        outcome: "succeeded",
+        detail: {
+          generation: report.generation,
+          domains: report.domains,
+          added: report.added,
+          removed: report.removed,
+        },
+      });
+      eventHub.publish("domain_reload", report);
       return c.json(report, 200);
     } catch (err) {
+      const msg = (err as Error).message;
+      auditRecorder.record({
+        domainId: "global",
+        action: "domain_pack_reload",
+        actor,
+        targetId: "all-packs",
+        outcome: "failed",
+        detail: { error: msg, active_generation: deps.registry.generation },
+      });
       return c.json(
         {
           error: "domain_pack_reload_failed",
-          message: (err as Error).message,
+          message: msg,
           active_generation: deps.registry.generation,
           active_domains: deps.registry.listDomainIds(),
         },
@@ -126,9 +257,32 @@ export function mountMemoryPanelRoutes(app: Hono, deps: MemoryPanelDeps): void {
         decision,
         reason,
       });
+      auditRecorder.record({
+        domainId: updated.domain_id,
+        action: decision === "approved" ? "posttrain_approve" : "posttrain_reject",
+        actor: approver || "panel-operator",
+        targetId: updated.run_id,
+        approvalRef,
+        outcome: "succeeded",
+        detail: {
+          lora_slot_id: updated.lora_slot_id,
+          dataset_sha256: updated.dataset_sha256,
+          status: updated.status,
+          reason,
+        },
+      });
       return c.json(updated);
     } catch (err) {
       const msg = (err as Error).message;
+      auditRecorder.record({
+        domainId: "global",
+        action: decision === "approved" ? "posttrain_approve" : "posttrain_reject",
+        actor: approver || "panel-operator",
+        targetId: c.req.param("runId"),
+        approvalRef,
+        outcome: "failed",
+        detail: { error: msg },
+      });
       const status = msg.includes("tampered") ? 409 : msg.includes("not found") ? 404 : 400;
       return c.json({ error: "approval_failed", message: msg }, status);
     }
@@ -173,9 +327,27 @@ export function mountMemoryPanelRoutes(app: Hono, deps: MemoryPanelDeps): void {
         decision,
         note,
       });
+      auditRecorder.record({
+        domainId,
+        action: decision === "approved" ? "golden_approve" : "golden_reject",
+        actor: approver || "panel-operator",
+        targetId: updated.candidate_id,
+        approvalRef,
+        outcome: "succeeded",
+        detail: { status: updated.status, note },
+      });
       return c.json(updated);
     } catch (err) {
       const msg = (err as Error).message;
+      auditRecorder.record({
+        domainId,
+        action: decision === "approved" ? "golden_approve" : "golden_reject",
+        actor: approver || "panel-operator",
+        targetId: c.req.param("candidateId"),
+        approvalRef,
+        outcome: "failed",
+        detail: { error: msg },
+      });
       const status = msg.includes("PII") ? 422 : msg.includes("not found") ? 404 : 400;
       return c.json({ error: "golden_decision_failed", message: msg }, status);
     }

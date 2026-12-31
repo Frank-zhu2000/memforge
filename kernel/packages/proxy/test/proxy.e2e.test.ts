@@ -823,6 +823,8 @@ describe("MemForge Proxy E2E (real HTTP upstream + real hs-decide mock + real JS
     // 4. Admin-protected zero-downtime hot-reload updates generation & syncs ontology-rsi sidecar
     const unauthReload = await replicaB.app.request("/api/panel/domains/reload", { method: "POST" });
     expect(unauthReload.status).toBe(401);
+    expect((await replicaB.app.request("/api/panel/audit")).status).toBe(401);
+    expect((await replicaB.app.request("/api/panel/events")).status).toBe(401);
 
     const okReload = await replicaB.app.request("/api/panel/domains/reload", {
       method: "POST",
@@ -838,6 +840,14 @@ describe("MemForge Proxy E2E (real HTTP upstream + real hs-decide mock + real JS
     expect(reloadBody.generation).toBe(2);
     expect(reloadBody.ontology_rsi.ok).toBe(true);
     expect(sidecarReloadCalls).toEqual(["adm-reload-tok"]);
+
+    // Verify immutable audit log & SSE stream on Replica B under admin token
+    const auditB = await replicaB.app.request("/api/panel/audit", {
+      headers: { "X-MemForge-Admin-Token": "adm-reload-tok" },
+    });
+    expect(auditB.status).toBe(200);
+    const auditBJson = (await auditB.json()) as { events: Array<{ action: string; outcome: string }> };
+    expect(auditBJson.events.some((e) => e.action === "domain_pack_reload" && e.outcome === "succeeded")).toBe(true);
 
     // 5. Prometheus /metrics exposes native Histogram buckets, LoRA ROI tokens, state backend & pack generation
     const metricsText = await (await replicaB.app.request("/metrics")).text();

@@ -92,3 +92,18 @@ CREATE TABLE IF NOT EXISTS cas_asset_versions (
 ) ENGINE = MergeTree()
 PARTITION BY (domain_id, asset_type)
 ORDER BY (domain_id, asset_type, asset_id, version);
+
+
+CREATE TABLE IF NOT EXISTS admin_audit_logs (
+    audit_id               String,
+    domain_id              LowCardinality(String),  -- target domain_id or 'global' for cross-domain ops
+    action                 LowCardinality(String),  -- posttrain_approve | golden_approve | lora_route_update | cas_rollback | domain_pack_reload | circuit_breaker_trip
+    actor                  LowCardinality(String),
+    target_id              String,
+    approval_ref           String DEFAULT '',
+    outcome                LowCardinality(String),  -- succeeded | failed
+    detail_json            String DEFAULT '{}',     -- Redacted structured metadata (zero raw secrets)
+    created_at             DateTime64(3, 'UTC') DEFAULT now64(3)
+) ENGINE = MergeTree()
+PARTITION BY (domain_id, toYYYYMM(created_at))
+ORDER BY (domain_id, action, created_at, audit_id);

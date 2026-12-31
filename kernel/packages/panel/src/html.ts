@@ -538,8 +538,10 @@ export function renderMemoryPanelHtml(): string {
       <button class="tab-btn" role="tab" aria-selected="false" data-tab="cas">CAS &amp; Outer RSI</button>
       <button class="tab-btn" role="tab" aria-selected="false" data-tab="posttrain">PostTrain Approval</button>
       <button class="tab-btn" role="tab" aria-selected="false" data-tab="knowledge">Memory &amp; Tools</button>
+      <button class="tab-btn" role="tab" aria-selected="false" data-tab="audit">Audit &amp; Live</button>
     </nav>
     <div class="controls">
+      <span id="sse-status" class="mono muted" style="font-size:0.75rem">Connecting</span>
       <select id="domain-filter" aria-label="Filter by domain">
         <option value="">All domains</option>
       </select>
@@ -551,7 +553,10 @@ export function renderMemoryPanelHtml(): string {
     <div class="metrics-strip" id="metrics-strip"></div>
 
     <section class="panel-view active" id="view-domains">
-      <div class="section-head"><h2>Domain Packs &amp; Isolation ACL</h2></div>
+      <div class="section-head">
+        <h2>Domain Packs &amp; Isolation ACL</h2>
+        <button type="button" class="btn" id="reload-packs-btn">Reload packs</button>
+      </div>
       <div tabindex="0" role="region" aria-labelledby="cap-domains" class="table-wrapper">
         <table>
           <caption id="cap-domains">Registered domain packs</caption>
@@ -680,6 +685,27 @@ export function renderMemoryPanelHtml(): string {
         <button type="button" class="btn btn-primary" id="tool-run-btn">Run tool</button>
       </div>
       <pre class="tool-output mono" id="tool-output">Select a domain, role, and tool to query.</pre>
+    </section>
+
+    <section class="panel-view" id="view-audit">
+      <div class="section-head"><h2>Immutable Control-Plane Audit Log</h2></div>
+      <div tabindex="0" role="region" aria-labelledby="cap-audit" class="table-wrapper">
+        <table>
+          <caption id="cap-audit">Immutable admin audit log</caption>
+          <thead>
+            <tr>
+              <th>Time (UTC)</th>
+              <th>Action</th>
+              <th>Actor</th>
+              <th>Domain / Target</th>
+              <th>Approval ref</th>
+              <th>Outcome</th>
+              <th>Detail</th>
+            </tr>
+          </thead>
+          <tbody id="audit-tbody"></tbody>
+        </table>
+      </div>
     </section>
   </main>
 
@@ -1049,6 +1075,23 @@ export function renderMemoryPanelHtml(): string {
               '</div></td>' +
             '</tr>';
           }).join("");
+
+      const auditAll = state.audit_logs || [];
+      const auditList = filterDom ? auditAll.filter((a) => a.domain_id === filterDom || a.domain_id === "global") : auditAll;
+      $("audit-tbody").innerHTML = auditList.length === 0
+        ? '<tr><td colspan="7" class="muted">No control-plane audit entries recorded yet.</td></tr>'
+        : auditList.map((a) => {
+            const cls = a.outcome === "succeeded" ? "state-ok" : "state-danger";
+            return '<tr>' +
+              '<th class="mono">' + esc((a.created_at || "").slice(0, 19)) + '</th>' +
+              '<td data-label="Action" class="mono">' + esc(a.action) + '</td>' +
+              '<td data-label="Actor">' + esc(a.actor) + '</td>' +
+              '<td data-label="Domain / Target" class="mono">' + esc(a.domain_id + " / " + a.target_id) + '</td>' +
+              '<td data-label="Approval ref" class="mono">' + esc(a.approval_ref || "-") + '</td>' +
+              '<td data-label="Outcome"><span class="' + cls + '">' + esc(a.outcome) + '</span></td>' +
+              '<td data-label="Detail" class="mono">' + esc((a.detail_json || "{}").slice(0, 160)) + '</td>' +
+            '</tr>';
+          }).join("");
     }
 
     document.addEventListener("click", (e) => {
@@ -1167,6 +1210,18 @@ export function renderMemoryPanelHtml(): string {
             await loadOverview();
           },
         });
+      } else if (btn.id === "reload-packs-btn") {
+        openConfirm({
+          title: "Hot-reload Domain Packs",
+          desc: "Atomically validates all domain-packs/pack-* manifests, PII rules, and ontology schemas across both runtimes. Failures keep active packs untouched.",
+          confirmLabel: "Reload now",
+          onConfirm: async () => {
+            const r = await fetch("/api/panel/domains/reload", { method: "POST" });
+            const body = await r.json();
+            showToast(r.ok ? "Reloaded packs (gen " + body.generation + ")" : "Reload failed: " + (body.message || r.status));
+            await loadOverview();
+          },
+        });
       } else if (btn.id === "trigger-refine-btn") {
         const defaultDom = $("domain-filter").value || (state.domains[0] && state.domains[0].domain_id) || "";
         openConfirm({
@@ -1267,7 +1322,57 @@ export function renderMemoryPanelHtml(): string {
       $("tool-output").textContent = JSON.stringify(data, null, 2);
     });
 
+    let refreshTimer = null;
+    function scheduleLiveRefresh() {
+      if (refreshTimer) return;
+      refreshTimer = setTimeout(async () => {
+        refreshTimer = null;
+        await loadOverview();
+      }, 150);
+    }
+
+    function connectEventStream() {
+      if (typeof EventSource === "undefined") return;
+      const badge = $("sse-status");
+      const es = new EventSource("/api/panel/events");
+      es.addEventListener("connected", () => {
+        badge.textContent = "Live";
+        badge.className = "mono state-ok";
+      });
+      es.addEventListener("circuit_breaker", (ev) => {
+        try {
+          const d = JSON.parse(ev.data);
+          showToast("Circuit breaker tripped: " + d.domain_id + "/" + d.slot_id);
+        } catch {}
+        scheduleLiveRefresh();
+      });
+      es.addEventListener("refine_job", (ev) => {
+        try {
+          const d = JSON.parse(ev.data);
+          if (d.status === "succeeded" || d.status === "failed") {
+            showToast("Job " + d.job_id + " " + d.status);
+          }
+        } catch {}
+        scheduleLiveRefresh();
+      });
+      es.addEventListener("domain_reload", (ev) => {
+        try {
+          const d = JSON.parse(ev.data);
+          showToast("Domain Packs reloaded (gen " + d.generation + ")");
+        } catch {}
+        scheduleLiveRefresh();
+      });
+      es.addEventListener("audit_log", () => {
+        scheduleLiveRefresh();
+      });
+      es.onerror = () => {
+        badge.textContent = "Reconnecting";
+        badge.className = "mono state-warn";
+      };
+    }
+
     await loadOverview();
+    connectEventStream();
   </script>
 </body>
 </html>`;

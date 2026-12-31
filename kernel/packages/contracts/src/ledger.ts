@@ -2,7 +2,7 @@ import { z } from "zod";
 import { DomainIdSchema, Sha256HexSchema } from "./ids.js";
 
 /**
- * Runtime schemas mirroring the 4 ClickHouse tables in `shared/contracts/atif_ledger.sql`.
+ * Runtime schemas mirroring the 5 ClickHouse tables in `shared/contracts/atif_ledger.sql`.
  */
 
 export const ATIF_LEDGER_TABLES = [
@@ -10,6 +10,7 @@ export const ATIF_LEDGER_TABLES = [
   "decision_gate_logs",
   "external_reward_events",
   "cas_asset_versions",
+  "admin_audit_logs",
 ] as const;
 
 export type AtifLedgerTable = (typeof ATIF_LEDGER_TABLES)[number];
@@ -140,3 +141,33 @@ export const CasAssetVersionRowSchema = z
   .strict();
 
 export type CasAssetVersionRow = z.infer<typeof CasAssetVersionRowSchema>;
+
+export const AdminAuditActionSchema = z.enum([
+  "posttrain_approve",
+  "posttrain_reject",
+  "golden_approve",
+  "golden_reject",
+  "lora_route_update",
+  "lora_route_rollback",
+  "cas_rollback",
+  "domain_pack_reload",
+  "circuit_breaker_trip",
+]);
+
+export type AdminAuditAction = z.infer<typeof AdminAuditActionSchema>;
+
+export const AdminAuditLogRowSchema = z
+  .object({
+    audit_id: z.string().min(1),
+    domain_id: z.string().min(1),
+    action: AdminAuditActionSchema,
+    actor: z.string().min(1),
+    target_id: z.string().min(1),
+    approval_ref: z.string().default(""),
+    outcome: z.enum(["succeeded", "failed"]),
+    detail_json: z.string().default("{}"),
+    created_at: ClickHouseTimestampSchema.optional(),
+  })
+  .strict();
+
+export type AdminAuditLogRow = z.infer<typeof AdminAuditLogRowSchema>;

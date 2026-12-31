@@ -1,11 +1,13 @@
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import {
+  AdminAuditLogRowSchema,
   AtifTrajectoryRowSchema,
   CasAssetVersionRowSchema,
   DecisionGateLogRowSchema,
   ExternalRewardEventRowSchema,
   noopLogger,
+  type AdminAuditLogRow,
   type AtifTrajectoryRow,
   type CasAssetVersionRow,
   type DecisionGateLogRow,
@@ -32,6 +34,10 @@ export type ExternalRewardEventInput = Omit<ExternalRewardEventRow, "event_ts" |
 };
 
 export type CasAssetVersionInput = Omit<CasAssetVersionRow, "created_at"> & {
+  readonly created_at?: string | Date;
+};
+
+export type AdminAuditLogInput = Omit<AdminAuditLogRow, "created_at"> & {
   readonly created_at?: string | Date;
 };
 
@@ -145,6 +151,15 @@ export class AtifLedgerWriter {
       created_at: normalizeTs(input.created_at),
     });
     this.sink.enqueue("cas_asset_versions", validated);
+    return validated;
+  }
+
+  recordAdminAudit(input: AdminAuditLogInput): AdminAuditLogRow {
+    const validated = AdminAuditLogRowSchema.parse({
+      ...input,
+      created_at: normalizeTs(input.created_at),
+    });
+    this.sink.enqueue("admin_audit_logs", validated);
     return validated;
   }
 

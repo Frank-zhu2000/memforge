@@ -49,6 +49,7 @@ export class ClickHouseAtifSink implements LedgerSink {
     decision_gate_logs: [],
     external_reward_events: [],
     cas_asset_versions: [],
+    admin_audit_logs: [],
   };
   private timer: ReturnType<typeof setInterval> | null = null;
   private flushing = false;

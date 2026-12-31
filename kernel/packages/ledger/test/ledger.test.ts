@@ -16,14 +16,15 @@ const REPO_ROOT = path.resolve(__dirname, "../../../..");
 const DDL_PATH = path.join(REPO_ROOT, "shared", "contracts", "atif_ledger.sql");
 
 describe("AtifLedgerWriter (ClickHouse + JSONL dual-mode)", () => {
-  it("parses all 4 CREATE TABLE statements from shared/contracts/atif_ledger.sql", () => {
+  it("parses all 5 CREATE TABLE statements from shared/contracts/atif_ledger.sql", () => {
     const ddl = readFileSync(DDL_PATH, "utf8");
     const stmts = splitSqlStatements(ddl);
-    expect(stmts.length).toBe(4);
+    expect(stmts.length).toBe(5);
     expect(stmts[0]).toContain("CREATE TABLE IF NOT EXISTS atif_trajectories");
     expect(stmts[1]).toContain("CREATE TABLE IF NOT EXISTS decision_gate_logs");
     expect(stmts[2]).toContain("CREATE TABLE IF NOT EXISTS external_reward_events");
     expect(stmts[3]).toContain("CREATE TABLE IF NOT EXISTS cas_asset_versions");
+    expect(stmts[4]).toContain("CREATE TABLE IF NOT EXISTS admin_audit_logs");
   });
 
   it("batches, flushes, retries on transient error, and runs DDL against ClickHouseClientLike", async () => {
@@ -55,7 +56,7 @@ describe("AtifLedgerWriter (ClickHouse + JSONL dual-mode)", () => {
     const writer = new AtifLedgerWriter(sink);
 
     await writer.ensureSchemaFromFile(DDL_PATH);
-    expect(commands.length).toBe(4);
+    expect(commands.length).toBe(5);
 
     writer.recordTrajectory({
       trace_id: "tr-1",
@@ -189,6 +190,18 @@ describe("AtifLedgerWriter (ClickHouse + JSONL dual-mode)", () => {
         created_by: "harness-rsi",
       });
 
+      writer.recordAdminAudit({
+        audit_id: "aud-eng-1",
+        domain_id: domainId,
+        action: "posttrain_approve",
+        actor: "ops-lead",
+        target_id: "pt-eng-01",
+        approval_ref: "APPR-ENG-1",
+        outcome: "succeeded",
+        detail_json: JSON.stringify({ note: "verified" }),
+        created_at: now,
+      });
+
       await writer.close();
 
       const jsonlSink = writer.sink as JsonlAtifSink;
@@ -196,6 +209,7 @@ describe("AtifLedgerWriter (ClickHouse + JSONL dual-mode)", () => {
       expect(jsonlSink.readRows("decision_gate_logs")[0]?.chosen_label).toBe("new_rule");
       expect(jsonlSink.readRows("external_reward_events")[0]?.reward_score).toBe(1);
       expect(jsonlSink.readRows("cas_asset_versions")[0]?.status).toBe("active");
+      expect(jsonlSink.readRows("admin_audit_logs")[0]?.action).toBe("posttrain_approve");
     } finally {
       rmSync(tmpDir, { recursive: true, force: true });
     }
