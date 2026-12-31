@@ -1,7 +1,9 @@
 # syntax=docker/dockerfile:1.7
 # Multi-stage production Dockerfile for MemForge Kernel Proxy & Control Panel (Node 22 Alpine)
+# Run pnpm install & TypeScript build natively on $BUILDPLATFORM (zero native runtime addons),
+# then copy pure-JS production artifacts into target-arch runtime images (linux/amd64, linux/arm64).
 
-FROM node:22-alpine AS builder
+FROM --platform=$BUILDPLATFORM node:22-alpine AS builder
 WORKDIR /workspace
 RUN corepack enable && corepack prepare pnpm@10 --activate
 
@@ -9,7 +11,10 @@ COPY kernel/package.json kernel/pnpm-lock.yaml kernel/pnpm-workspace.yaml kernel
 COPY kernel/packages ./kernel/packages
 
 WORKDIR /workspace/kernel
-RUN pnpm install --frozen-lockfile && pnpm typecheck
+RUN pnpm install --frozen-lockfile && \
+    pnpm typecheck && \
+    pnpm prune --prod && \
+    node -e "import('./packages/proxy/dist/index.js').then((m) => { if (typeof m.createMemForgeProxyApp !== 'function') process.exit(1); })"
 
 FROM node:22-alpine AS runtime
 WORKDIR /workspace
