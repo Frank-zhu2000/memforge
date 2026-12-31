@@ -226,7 +226,7 @@ jobs:
           cache-from: type=gha,scope=ontology
           cache-to: type=gha,mode=min,scope=ontology
       - name: Trivy Vulnerability Scan — Kernel Proxy Image
-        uses: aquasecurity/trivy-action@0.28.0
+        uses: aquasecurity/trivy-action@v0.36.0
         with:
           image-ref: ghcr.io/${{ env.OWNER_LC }}/memforge-kernel:scan-${{ env.IMAGE_TAG }}
           format: table
@@ -234,7 +234,7 @@ jobs:
           severity: CRITICAL,HIGH
           exit-code: "0"
       - name: Trivy Vulnerability Scan — Ontology-RSI Image
-        uses: aquasecurity/trivy-action@0.28.0
+        uses: aquasecurity/trivy-action@v0.36.0
         with:
           image-ref: ghcr.io/${{ env.OWNER_LC }}/memforge-ontology-rsi:scan-${{ env.IMAGE_TAG }}
           format: table
