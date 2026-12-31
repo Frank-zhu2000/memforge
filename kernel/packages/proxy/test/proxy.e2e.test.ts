@@ -860,4 +860,85 @@ describe("MemForge Proxy E2E (real HTTP upstream + real hs-decide mock + real JS
     expect(metricsText).toContain('memforge_state_backend_info{kind="memory"} 1');
     expect(metricsText).toContain("memforge_domain_pack_generation 2");
   });
+
+  it("enforces 3-tier control-plane RBAC (viewer / approver / admin) and records verified actor identity", async () => {
+    const registry = DomainPackRegistry.loadFromDirectory({ repoRoot: REPO_ROOT });
+    const piiDefense = new PiiDefenseEngine({ registry });
+    const ledger = AtifLedgerWriter.fromConfig({ kind: "memory" });
+    const adminAuthGuard = new PanelAdminAuthGuard({
+      accounts: [
+        { token: "tok-viewer", actor: "alice-viewer", role: "viewer" },
+        { token: "tok-approver", actor: "bob-approver", role: "approver" },
+        { token: "tok-admin", actor: "root-admin", role: "admin" },
+      ],
+    });
+
+    const app = createMemForgeProxyApp({
+      upstreamBaseUrl: "http://127.0.0.1:9999",
+      registry,
+      piiDefense,
+      ledger,
+      adminAuthGuard,
+    });
+
+    // 1. Viewer: allowed on read endpoints, 403 on approve & reload
+    const ovViewer = await app.request("/api/panel/overview", {
+      headers: { "X-MemForge-Admin-Token": "tok-viewer" },
+    });
+    expect(ovViewer.status).toBe(200);
+    const ovJson = (await ovViewer.json()) as { panel_principal: { actor: string; role: string } };
+    expect(ovJson.panel_principal).toEqual({ actor: "alice-viewer", role: "viewer", authKind: "panel_token" });
+
+    expect(
+      (
+        await app.request("/api/panel/posttrain/run-1/approve", {
+          method: "POST",
+          headers: { "X-MemForge-Admin-Token": "tok-viewer", "Content-Type": "application/json" },
+          body: JSON.stringify({ approver: "spoof", decision: "approved" }),
+        })
+      ).status,
+    ).toBe(403);
+    expect(
+      (
+        await app.request("/api/panel/domains/reload", {
+          method: "POST",
+          headers: { "X-MemForge-Admin-Token": "tok-viewer" },
+        })
+      ).status,
+    ).toBe(403);
+
+    // 2. Approver: passes RBAC on approve (503 since posttrainDir unset, NOT 401/403), 403 on reload
+    expect(
+      (
+        await app.request("/api/panel/posttrain/run-1/approve", {
+          method: "POST",
+          headers: { "X-MemForge-Admin-Token": "tok-approver", "Content-Type": "application/json" },
+          body: JSON.stringify({ approver: "bob", decision: "approved" }),
+        })
+      ).status,
+    ).toBe(503);
+    expect(
+      (
+        await app.request("/api/panel/domains/reload", {
+          method: "POST",
+          headers: { "X-MemForge-Admin-Token": "tok-approver" },
+        })
+      ).status,
+    ).toBe(403);
+
+    // 3. Admin: reload succeeds and immutable audit log records verified actor "root-admin" (ignoring spoofed header)
+    const reloadOk = await app.request("/api/panel/domains/reload", {
+      method: "POST",
+      headers: { "X-MemForge-Admin-Token": "tok-admin", "X-MemForge-Actor": "spoofed-actor" },
+    });
+    expect(reloadOk.status).toBe(200);
+
+    const audit = (
+      await (
+        await app.request("/api/panel/audit", { headers: { "X-MemForge-Admin-Token": "tok-viewer" } })
+      ).json()
+    ) as { events: Array<{ actor: string; action: string }> };
+    expect(audit.events[0]?.action).toBe("domain_pack_reload");
+    expect(audit.events[0]?.actor).toBe("root-admin");
+  });
 });

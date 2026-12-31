@@ -95,6 +95,9 @@ async function main(): Promise<void> {
       auditRecorder.hydrateFromSharedStore(),
     ]);
     hydratedSummary = { casTracks, memoryItems, loraRoutes, refineJobs, auditLogs };
+    await eventHub.attachSharedBus(stateStore).catch((err) => {
+      logger.warn("panel.pubsub_attach_failed", { error: (err as Error).message });
+    });
   }
   const skillRegistry = new SkillRegistry({ casStore, piiDefense });
 
@@ -218,6 +221,7 @@ async function main(): Promise<void> {
       refineQueue.flushSharedWrites(),
       auditRecorder.flushSharedWrites(),
     ]);
+    await eventHub.close();
     await otlpExporter.close();
     await ledger.close();
     await stateStore.close();

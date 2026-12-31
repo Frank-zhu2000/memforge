@@ -99,6 +99,49 @@ describe("AtifLedgerWriter (ClickHouse + JSONL dual-mode)", () => {
     expect(writer.stats().flushedRows).toBe(1);
     expect(inserted).toEqual([{ table: "atif_trajectories", count: 1 }]);
 
+    // Verify parameterized read-only ClickHouse historical audit query & SQL injection guard
+    const capturedQueries: string[] = [];
+    const querySink = new ClickHouseAtifSink({
+      url: "http://127.0.0.1:8123",
+      database: "memforge",
+      flushIntervalMs: 0,
+      client: {
+        ...fakeClient,
+        query: vi.fn(async ({ query }) => {
+          capturedQueries.push(query);
+          return {
+            json: async () => [
+              {
+                audit_id: "aud-ch-1",
+                domain_id: "ecommerce",
+                action: "domain_pack_reload",
+                actor: "root-admin",
+                target_id: "all-packs",
+                approval_ref: "",
+                outcome: "succeeded",
+                detail_json: "{}",
+                created_at: "2026-12-31 10:00:00.000",
+              },
+            ],
+          };
+        }),
+      },
+    });
+    const chRows = await querySink.queryAdminAuditLogs({
+      domainId: "ecommerce",
+      action: "domain_pack_reload",
+      sinceIso: "2026-12-01T00:00:00Z",
+      limit: 20,
+      offset: 5,
+    });
+    expect(chRows).toHaveLength(1);
+    expect(chRows[0]?.audit_id).toBe("aud-ch-1");
+    expect(capturedQueries[0]).toContain("WHERE domain_id = 'ecommerce' AND action = 'domain_pack_reload'");
+    expect(capturedQueries[0]).toContain("LIMIT 20 OFFSET 5");
+    await expect(
+      querySink.queryAdminAuditLogs({ domainId: "ecommerce'; DROP TABLE admin_audit_logs;--" }),
+    ).rejects.toThrow(/Invalid domain_id/);
+
     await writer.close();
   });
 

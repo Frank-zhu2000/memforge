@@ -1,7 +1,15 @@
 import { createClient, type ClickHouseClient } from "@clickhouse/client";
-import { ATIF_LEDGER_TABLES, noopLogger, type AtifLedgerTable, type KernelLogger } from "@memforge/contracts";
-import { splitSqlStatements } from "./format.js";
-import type { LedgerRowByTable, LedgerSink, LedgerSinkStats } from "./types.js";
+import {
+  AdminAuditActionSchema,
+  AdminAuditLogRowSchema,
+  ATIF_LEDGER_TABLES,
+  noopLogger,
+  type AdminAuditLogRow,
+  type AtifLedgerTable,
+  type KernelLogger,
+} from "@memforge/contracts";
+import { formatClickHouseUtc, splitSqlStatements } from "./format.js";
+import type { AdminAuditQueryOptions, LedgerRowByTable, LedgerSink, LedgerSinkStats } from "./types.js";
 
 /** Minimal subset of `@clickhouse/client` used by ClickHouseAtifSink (injectable for tests). */
 export interface ClickHouseClientLike {
@@ -11,7 +19,22 @@ export interface ClickHouseClientLike {
     values: readonly Record<string, unknown>[];
     format: "JSONEachRow";
   }): Promise<unknown>;
+  query?(params: {
+    query: string;
+    format: "JSONEachRow";
+  }): Promise<{ json<T = Record<string, unknown>>(): Promise<T[]> }>;
   close(): Promise<void>;
+}
+
+function escapeSqlLiteral(val: string): string {
+  return val.replace(/\\/g, "\\\\").replace(/'/g, "\\'");
+}
+
+function toClickHouseTsOrNull(iso: string | undefined): string | null {
+  if (!iso) return null;
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return null;
+  return formatClickHouseUtc(d);
 }
 
 export interface ClickHouseAtifSinkOptions {
@@ -161,6 +184,46 @@ export class ClickHouseAtifSink implements LedgerSink {
     if (this.ownsClient) {
       await this.client.close();
     }
+  }
+
+  /** Parameter-validated read-only ClickHouse pagination query for long-term immutable audit history. */
+  async queryAdminAuditLogs(opts: AdminAuditQueryOptions): Promise<readonly AdminAuditLogRow[]> {
+    if (!this.client.query) return [];
+    const clauses: string[] = [];
+    if (opts.domainId) {
+      if (!/^[a-z0-9_-]{1,64}$/i.test(opts.domainId)) {
+        throw new Error(`Invalid domain_id filter: ${opts.domainId}`);
+      }
+      clauses.push(`domain_id = '${escapeSqlLiteral(opts.domainId)}'`);
+    }
+    if (opts.action) {
+      const parsedAction = AdminAuditActionSchema.parse(opts.action);
+      clauses.push(`action = '${escapeSqlLiteral(parsedAction)}'`);
+    }
+    if (opts.actor) {
+      clauses.push(`actor = '${escapeSqlLiteral(opts.actor.slice(0, 128))}'`);
+    }
+    const sinceTs = toClickHouseTsOrNull(opts.sinceIso);
+    if (sinceTs) clauses.push(`created_at >= '${sinceTs}'`);
+    const untilTs = toClickHouseTsOrNull(opts.untilIso);
+    if (untilTs) clauses.push(`created_at <= '${untilTs}'`);
+
+    const limit = Math.max(1, Math.min(500, Math.floor(opts.limit ?? 50)));
+    const offset = Math.max(0, Math.min(100_000, Math.floor(opts.offset ?? 0)));
+    const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+    const sql =
+      `SELECT audit_id, domain_id, action, actor, target_id, approval_ref, outcome, detail_json, ` +
+      `formatDateTime(created_at, '%Y-%m-%d %H:%i:%S.000', 'UTC') AS created_at ` +
+      `FROM admin_audit_logs ${whereSql} ORDER BY created_at DESC, audit_id DESC LIMIT ${limit} OFFSET ${offset}`;
+
+    const rs = await this.client.query({ query: sql, format: "JSONEachRow" });
+    const rawRows = await rs.json<Record<string, unknown>>();
+    const validated: AdminAuditLogRow[] = [];
+    for (const row of rawRows) {
+      const parsed = AdminAuditLogRowSchema.safeParse(row);
+      if (parsed.success) validated.push(parsed.data);
+    }
+    return validated;
   }
 
   stats(): LedgerSinkStats {

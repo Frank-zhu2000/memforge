@@ -1,4 +1,4 @@
-import { Hono } from "hono";
+import { Hono, type Context } from "hono";
 import type { CasAssetStore, HierarchicalMemoryStore, SkillRegistry } from "@memforge/core";
 import type { DomainPackRegistry } from "@memforge/domain-pack";
 import type { AtifLedgerWriter } from "@memforge/ledger";
@@ -32,6 +32,7 @@ export interface MemoryPanelDeps {
   readonly listAsyncJobs?: () => readonly Record<string, unknown>[];
   readonly listCircuitBreakerTrips?: () => readonly Record<string, unknown>[];
   readonly onReloadDomains?: () => Promise<Record<string, unknown>>;
+  readonly resolvePanelPrincipal?: (c: Context) => { readonly actor: string; readonly role: string };
   readonly auditRecorder?: AdminAuditRecorder;
   readonly eventHub?: PanelEventHub;
   readonly stateBackendKind?: string;
@@ -53,6 +54,7 @@ export function mountMemoryPanelRoutes(app: Hono, deps: MemoryPanelDeps): void {
   });
 
   app.get("/api/panel/overview", (c) => {
+    const principal = deps.resolvePanelPrincipal?.(c) ?? { actor: "local-dev", role: "admin" };
     const domains = deps.registry.list().map((p) => ({
       domain_id: p.domainId,
       name: p.manifest.name,
@@ -65,8 +67,23 @@ export function mountMemoryPanelRoutes(app: Hono, deps: MemoryPanelDeps): void {
       active_skills: deps.skillRegistry ? deps.skillRegistry.listActiveSkills(p.domainId) : [],
     }));
 
+    const posttrainRuns = listPostTrainRuns(deps.posttrainDir);
+    const evalTrends = posttrainRuns
+      .filter((r) => r.blind_eval !== null)
+      .map((r) => ({
+        run_id: r.run_id,
+        domain_id: r.domain_id,
+        lora_slot_id: r.lora_slot_id,
+        eval_run_id: r.blind_eval!.eval_run_id,
+        baseline_pass_rate: r.blind_eval!.baseline_pass_rate,
+        pass_rate: r.blind_eval!.pass_rate,
+        security_leak_rate: r.blind_eval!.security_leak_rate,
+        passed: r.blind_eval!.passed,
+      }));
+
     return c.json({
       domains,
+      panel_principal: principal,
       pack_generation: deps.registry.generation,
       pack_reloaded_at: deps.registry.lastReloadedAt,
       state_backend: deps.stateBackendKind ?? "memory",
@@ -76,7 +93,8 @@ export function mountMemoryPanelRoutes(app: Hono, deps: MemoryPanelDeps): void {
       memory_layers: deps.memoryStore
         ? deps.memoryStore.countsByLayer()
         : { L0: 0, L1: 0, L2: 0, L3: 0 },
-      posttrain_runs: listPostTrainRuns(deps.posttrainDir),
+      posttrain_runs: posttrainRuns,
+      eval_trends: evalTrends,
       golden_candidates: listGoldenCandidates(deps.posttrainDir),
       async_jobs: deps.listAsyncJobs ? deps.listAsyncJobs() : [],
       circuit_breaker_trips: deps.listCircuitBreakerTrips ? deps.listCircuitBreakerTrips() : [],
@@ -84,17 +102,39 @@ export function mountMemoryPanelRoutes(app: Hono, deps: MemoryPanelDeps): void {
     });
   });
 
-  app.get("/api/panel/audit", (c) => {
+  app.get("/api/panel/audit", async (c) => {
     const domainId = c.req.query("domain_id")?.trim() || undefined;
     const action = c.req.query("action")?.trim() || undefined;
+    const actor = c.req.query("actor")?.trim() || undefined;
+    const sinceIso = c.req.query("since")?.trim() || undefined;
+    const untilIso = c.req.query("until")?.trim() || undefined;
     const limitRaw = Number(c.req.query("limit") ?? "50");
-    const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(200, Math.floor(limitRaw)) : 50;
-    const events = auditRecorder.list({
+    const offsetRaw = Number(c.req.query("offset") ?? "0");
+    const sourceRaw = c.req.query("source")?.trim();
+    const source =
+      sourceRaw === "clickhouse" || sourceRaw === "memory" || sourceRaw === "auto"
+        ? sourceRaw
+        : "auto";
+    const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(500, Math.floor(limitRaw)) : 50;
+    const offset = Number.isFinite(offsetRaw) && offsetRaw >= 0 ? Math.floor(offsetRaw) : 0;
+
+    const result = await auditRecorder.query({
       ...(domainId ? { domainId } : {}),
       ...(action ? { action } : {}),
+      ...(actor ? { actor } : {}),
+      ...(sinceIso ? { sinceIso } : {}),
+      ...(untilIso ? { untilIso } : {}),
       limit,
+      offset,
+      source,
     });
-    return c.json({ events, total: events.length });
+    return c.json({
+      source: result.source,
+      events: result.events,
+      total: result.events.length,
+      limit: result.limit,
+      offset: result.offset,
+    });
   });
 
   // Real-time Server-Sent Events (SSE) stream for circuit breaker, refine jobs, audit logs, and reloads
@@ -185,7 +225,11 @@ export function mountMemoryPanelRoutes(app: Hono, deps: MemoryPanelDeps): void {
         501,
       );
     }
-    const actor = c.req.header("x-memforge-actor")?.trim() || "panel-admin";
+    const principal = deps.resolvePanelPrincipal?.(c);
+    const actor =
+      (principal && principal.actor !== "local-dev" ? principal.actor : undefined) ||
+      c.req.header("x-memforge-actor")?.trim() ||
+      "panel-admin";
     try {
       const report = await deps.onReloadDomains();
       auditRecorder.record({

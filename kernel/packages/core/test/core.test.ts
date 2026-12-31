@@ -472,11 +472,13 @@ describe("@memforge/core — CAS Store, Delta Mental Pages & Outer Flywheel", ()
     const kv = new Map<string, string>();
     const hashes = new Map<string, Map<string, string>>();
     const windows = new Map<string, number[]>();
+    const pubsub = new Map<string, Set<net.Socket>>();
 
     const encodeBulk = (val: string | null): string =>
       val === null ? "$-1\r\n" : `$${Buffer.byteLength(val, "utf8")}\r\n${val}\r\n`;
 
     const server = net.createServer((socket) => {
+      socket.on("error", () => {});
       let buf = Buffer.alloc(0);
       socket.on("data", (chunk: Buffer) => {
         buf = Buffer.concat([buf, chunk]);
@@ -569,6 +571,29 @@ describe("@memforge/core — CAS Store, Delta Mental Pages & Outer Flywheel", ()
                 socket.write(":0\r\n");
               }
             }
+          } else if (cmd === "SUBSCRIBE") {
+            const ch = args[1]!;
+            let set = pubsub.get(ch);
+            if (!set) {
+              set = new Set();
+              pubsub.set(ch, set);
+            }
+            set.add(socket);
+            socket.write(`*3\r\n${encodeBulk("subscribe")}${encodeBulk(ch)}:${set.size}\r\n`);
+          } else if (cmd === "UNSUBSCRIBE") {
+            const ch = args[1]!;
+            pubsub.get(ch)?.delete(socket);
+            socket.write(`*3\r\n${encodeBulk("unsubscribe")}${encodeBulk(ch)}:0\r\n`);
+          } else if (cmd === "PUBLISH") {
+            const ch = args[1]!;
+            const msg = args[2]!;
+            const subs = [...(pubsub.get(ch) ?? [])];
+            for (const subSock of subs) {
+              if (!subSock.destroyed) {
+                subSock.write(`*3\r\n${encodeBulk("message")}${encodeBulk(ch)}${encodeBulk(msg)}`);
+              }
+            }
+            socket.write(`:${subs.length}\r\n`);
           } else {
             socket.write("+OK\r\n");
           }
@@ -646,6 +671,17 @@ describe("@memforge/core — CAS Store, Delta Mental Pages & Outer Flywheel", ()
       const memListR2 = mem2.listByDomain(ecom);
       expect(memListR2).toHaveLength(1);
       expect(memListR2[0]?.contentRedacted).toContain("[REDACTED:cn_mobile]");
+
+      // Also verify wire-level RESP2 Pub/Sub across dedicated subscriber socket
+      const receivedPubSub: string[] = [];
+      const unsub = await redisStore.subscribe("panel:events", (msg) => {
+        receivedPubSub.push(msg);
+      });
+      const fanoutCount = await redisStore.publish("panel:events", '{"type":"circuit_breaker","slot":"s1"}');
+      expect(fanoutCount).toBe(1);
+      await new Promise((r) => setTimeout(r, 40));
+      expect(receivedPubSub).toEqual(['{"type":"circuit_breaker","slot":"s1"}']);
+      await unsub();
 
       // Also verify InMemorySharedStateStore contract parity
       const memState = new InMemorySharedStateStore("mf-mem");

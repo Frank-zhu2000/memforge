@@ -636,6 +636,9 @@ export function renderMemoryPanelHtml(): string {
     </section>
 
     <section class="panel-view" id="view-posttrain">
+      <div class="section-head"><h2>Blind Eval Pass-Rate &amp; Zero-Leak Trend</h2></div>
+      <div class="cat-strip" id="eval-trend-strip" style="display:none"></div>
+
       <div class="section-head"><h2>Frozen Prepare Runs &amp; Native Approval</h2></div>
       <div tabindex="0" role="region" aria-labelledby="cap-pt" class="table-wrapper">
         <table>
@@ -688,7 +691,14 @@ export function renderMemoryPanelHtml(): string {
     </section>
 
     <section class="panel-view" id="view-audit">
-      <div class="section-head"><h2>Immutable Control-Plane Audit Log</h2></div>
+      <div class="section-head">
+        <h2>Immutable Control-Plane Audit Log</h2>
+        <div class="inline-actions">
+          <button type="button" class="btn" id="audit-prev-btn">Prev</button>
+          <span id="audit-page-label" class="mono muted" style="align-self:center;font-size:0.75rem">Page 1</span>
+          <button type="button" class="btn" id="audit-next-btn">Next</button>
+        </div>
+      </div>
       <div tabindex="0" role="region" aria-labelledby="cap-audit" class="table-wrapper">
         <table>
           <caption id="cap-audit">Immutable admin audit log</caption>
@@ -787,6 +797,8 @@ export function renderMemoryPanelHtml(): string {
     let state = null;
     let pendingAction = null;
     let activeDiffRun = null;
+    let auditPageOffset = 0;
+    const AUDIT_PAGE_SIZE = 50;
 
     const $ = (id) => document.getElementById(id);
     const toastEl = $("toast");
@@ -1029,6 +1041,21 @@ export function renderMemoryPanelHtml(): string {
             '</tr>';
           }).join("");
 
+      const trendsAll = state.eval_trends || [];
+      const trends = filterDom ? trendsAll.filter((t) => t.domain_id === filterDom) : trendsAll;
+      const trendStrip = $("eval-trend-strip");
+      if (trends.length > 0) {
+        trendStrip.style.display = "grid";
+        trendStrip.innerHTML = trends.slice(0, 8).map((t) =>
+          '<div class="cat-cell"><span class="muted">' + esc(t.domain_id + " / " + t.run_id) +
+          '</span><strong class="' + (t.passed && t.security_leak_rate === 0 ? "state-ok" : "state-danger") + '">' +
+          (t.pass_rate * 100).toFixed(1) + '% · leak ' + (t.security_leak_rate * 100).toFixed(1) + '%</strong></div>'
+        ).join("");
+      } else {
+        trendStrip.style.display = "none";
+        trendStrip.innerHTML = "";
+      }
+
       $("posttrain-tbody").innerHTML = runs.length === 0
         ? '<tr><td colspan="8" class="muted">No frozen post-training runs found in data/posttrain/.</td></tr>'
         : runs.map((r) => {
@@ -1078,6 +1105,12 @@ export function renderMemoryPanelHtml(): string {
 
       const auditAll = state.audit_logs || [];
       const auditList = filterDom ? auditAll.filter((a) => a.domain_id === filterDom || a.domain_id === "global") : auditAll;
+      renderAuditRows(auditList);
+    }
+
+    function renderAuditRows(auditList) {
+      $("audit-page-label").textContent = "Page " + (Math.floor(auditPageOffset / AUDIT_PAGE_SIZE) + 1);
+      $("audit-prev-btn").disabled = auditPageOffset === 0;
       $("audit-tbody").innerHTML = auditList.length === 0
         ? '<tr><td colspan="7" class="muted">No control-plane audit entries recorded yet.</td></tr>'
         : auditList.map((a) => {
@@ -1092,6 +1125,17 @@ export function renderMemoryPanelHtml(): string {
               '<td data-label="Detail" class="mono">' + esc((a.detail_json || "{}").slice(0, 160)) + '</td>' +
             '</tr>';
           }).join("");
+    }
+
+    async function loadAuditPage(nextOffset) {
+      auditPageOffset = Math.max(0, nextOffset);
+      const filterDom = $("domain-filter").value;
+      const qs = new URLSearchParams({ limit: String(AUDIT_PAGE_SIZE), offset: String(auditPageOffset) });
+      if (filterDom) qs.set("domain_id", filterDom);
+      const resp = await fetch("/api/panel/audit?" + qs.toString());
+      if (!resp.ok) return;
+      const data = await resp.json();
+      renderAuditRows(data.events || []);
     }
 
     document.addEventListener("click", (e) => {
@@ -1302,9 +1346,11 @@ export function renderMemoryPanelHtml(): string {
       }
     });
 
-    $("domain-filter").addEventListener("change", renderAll);
+    $("domain-filter").addEventListener("change", () => { auditPageOffset = 0; renderAll(); });
     $("diff-filter").addEventListener("change", renderDiffTable);
     $("refresh-btn").addEventListener("click", loadOverview);
+    $("audit-prev-btn").addEventListener("click", () => loadAuditPage(auditPageOffset - AUDIT_PAGE_SIZE));
+    $("audit-next-btn").addEventListener("click", () => loadAuditPage(auditPageOffset + AUDIT_PAGE_SIZE));
     $("tool-domain").addEventListener("change", syncToolRoles);
     $("tool-role").addEventListener("change", syncRoleTools);
 
