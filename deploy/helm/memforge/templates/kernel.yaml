@@ -51,6 +51,8 @@ spec:
               value: {{ .Values.dependencies.vllmUrl | quote }}
             - name: MEMFORGE_DOMAIN_RPM_LIMIT
               value: "{{ .Values.dependencies.domainRpmLimit }}"
+            - name: MEMFORGE_HYGIENE_INTERVAL_SEC
+              value: "{{ .Values.dependencies.hygieneIntervalSec }}"
           {{- if .Values.dependencies.existingSecretName }}
           envFrom:
             - secretRef:

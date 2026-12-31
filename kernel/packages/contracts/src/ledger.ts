@@ -152,6 +152,8 @@ export const AdminAuditActionSchema = z.enum([
   "cas_rollback",
   "domain_pack_reload",
   "circuit_breaker_trip",
+  "hygiene_run",
+  "hygiene_gate_conflicts",
 ]);
 
 export type AdminAuditAction = z.infer<typeof AdminAuditActionSchema>;

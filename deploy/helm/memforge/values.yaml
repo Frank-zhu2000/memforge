@@ -4,7 +4,7 @@ imagePullSecrets: []
 kernel:
   image:
     repository: ghcr.io/frank-zhu2000/memforge-kernel
-    tag: "v0.1.0"
+    tag: "v0.2.0"
     pullPolicy: IfNotPresent
   replicas: 2
   port: 8787
@@ -27,7 +27,7 @@ kernel:
 ontologyRsi:
   image:
     repository: ghcr.io/frank-zhu2000/memforge-ontology-rsi
-    tag: "v0.1.0"
+    tag: "v0.2.0"
     pullPolicy: IfNotPresent
   replicas: 2
   port: 8790
@@ -62,6 +62,7 @@ dependencies:
   otlpEndpoint: ""
   vllmUrl: ""
   domainRpmLimit: 0
+  hygieneIntervalSec: 0
   # Reference an existing K8s Secret containing API keys & tokens (never hardcode secrets in values.yaml)
   existingSecretName: "memforge-secrets"
 
@@ -83,3 +84,13 @@ kueuePostTrain:
   runId: "pt-kueue-001"
   trainerBackend: "ms_swift"
   gpuCount: 1
+
+hygieneCron:
+  enabled: false
+  schedule: "0 */6 * * *"
+  image: "busybox:1.36"
+  staleDays: 90
+  domains:
+    - ecommerce
+    - engineering
+    - sre

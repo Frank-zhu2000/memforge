@@ -431,8 +431,13 @@ export function createMemForgeProxyApp(config: MemForgeProxyConfig): Hono {
 
   // Isolated Control Plane 3-Tier RBAC guard for `/panel` & `/api/panel/*`
   const panelPrincipals = new WeakMap<Request, PanelPrincipal>();
-  const resolveRequiredPanelRole = (method: string, pathname: string): PanelRole => {
+  const resolveRequiredPanelRole = (c: Context): PanelRole => {
+    const method = c.req.method;
+    const pathname = c.req.path;
     if (method === "GET" || method === "HEAD") return "viewer";
+    if (pathname.endsWith("/hygiene/" + pathname.split("/")[4] + "/run") && c.req.query("dry_run") === "true") {
+      return "viewer";
+    }
     if (
       pathname.startsWith("/api/panel/posttrain/") ||
       pathname.startsWith("/api/panel/golden/")
@@ -443,7 +448,7 @@ export function createMemForgeProxyApp(config: MemForgeProxyConfig): Hono {
   };
 
   const panelGuardMiddleware = async (c: Context, next: () => Promise<void>): Promise<Response | void> => {
-    const requiredRole = resolveRequiredPanelRole(c.req.method, c.req.path);
+    const requiredRole = resolveRequiredPanelRole(c);
     const check = adminAuthGuard.authorize(
       {
         authorizationHeader: c.req.header("authorization"),
@@ -467,6 +472,8 @@ export function createMemForgeProxyApp(config: MemForgeProxyConfig): Hono {
   app.use("/panel", panelGuardMiddleware);
   app.use("/api/panel/*", panelGuardMiddleware);
 
+  const latestHygieneByDomain = new Map<string, Record<string, unknown>>();
+
   // Mount MemoryPanel UI (`/panel`) & Control Plane API (`/api/panel/*`)
   mountMemoryPanelRoutes(app, {
     registry: config.registry,
@@ -484,6 +491,40 @@ export function createMemForgeProxyApp(config: MemForgeProxyConfig): Hono {
     listAsyncJobs: () => refineQueue.listJobs() as unknown as readonly Record<string, unknown>[],
     listCircuitBreakerTrips: () =>
       circuitBreaker.listTrips() as unknown as readonly Record<string, unknown>[],
+    listHygieneReports: () => [...latestHygieneByDomain.values()],
+    ...(config.ontologyRsiUrl
+      ? {
+          onRunHygiene: async (domainId, payload) => {
+            const resp = await fetcher(
+              `${config.ontologyRsiUrl!.replace(/\/+$/, "")}/v1/domains/${encodeURIComponent(domainId)}/hygiene`,
+              {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify(payload),
+                signal: AbortSignal.timeout(15_000),
+              },
+            );
+            const data = (await resp.json().catch(() => ({}))) as Record<string, unknown>;
+            if (!resp.ok) throw new Error(`ontology-rsi hygiene HTTP ${resp.status}: ${JSON.stringify(data)}`);
+            latestHygieneByDomain.set(domainId, data);
+            return data;
+          },
+          onGateHygieneConflicts: async (domainId, payload) => {
+            const resp = await fetcher(
+              `${config.ontologyRsiUrl!.replace(/\/+$/, "")}/v1/domains/${encodeURIComponent(domainId)}/hygiene/gate-conflicts`,
+              {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify(payload),
+                signal: AbortSignal.timeout(30_000),
+              },
+            );
+            const data = (await resp.json().catch(() => ({}))) as Record<string, unknown>;
+            if (!resp.ok) throw new Error(`ontology-rsi gate-conflicts HTTP ${resp.status}: ${JSON.stringify(data)}`);
+            return data;
+          },
+        }
+      : {}),
     onReloadDomains: async () => {
       try {
         const reloaded = config.registry.reloadFromDirectory({

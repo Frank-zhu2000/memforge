@@ -9,7 +9,8 @@ export type PanelSseEventType =
   | "audit_log"
   | "refine_job"
   | "circuit_breaker"
-  | "domain_reload";
+  | "domain_reload"
+  | "hygiene_report";
 
 export interface PanelSseEnvelope {
   readonly id: number;

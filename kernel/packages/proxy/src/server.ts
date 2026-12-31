@@ -211,7 +211,39 @@ async function main(): Promise<void> {
     });
   });
 
+  const hygieneIntervalSec = Number(process.env.MEMFORGE_HYGIENE_INTERVAL_SEC ?? "0");
+  let hygieneTimer: ReturnType<typeof setInterval> | null = null;
+  if (Number.isFinite(hygieneIntervalSec) && hygieneIntervalSec > 0 && ontologyRsiUrl) {
+    const runScheduledHygiene = async (): Promise<void> => {
+      for (const domId of registry.listDomainIds()) {
+        try {
+          const resp = await fetch(
+            `${ontologyRsiUrl.replace(/\/+$/, "")}/v1/domains/${encodeURIComponent(domId)}/hygiene`,
+            {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ dry_run: true }),
+              signal: AbortSignal.timeout(15_000),
+            },
+          );
+          if (!resp.ok) continue;
+          const report = (await resp.json()) as Record<string, unknown>;
+          const staleCount = Array.isArray(report.stale_candidates) ? report.stale_candidates.length : 0;
+          const conflictCount = Array.isArray(report.conflict_proposals) ? report.conflict_proposals.length : 0;
+          if (staleCount > 0 || conflictCount > 0) {
+            eventHub.publish("hygiene_report", { kind: "scheduled_drift", domain_id: domId, ...report });
+          }
+        } catch {
+          // Fail-soft: scheduled hygiene never impacts online proxy availability
+        }
+      }
+    };
+    hygieneTimer = setInterval(() => void runScheduledHygiene(), Math.max(60, hygieneIntervalSec) * 1_000);
+    hygieneTimer.unref();
+  }
+
   const shutdown = async (): Promise<void> => {
+    if (hygieneTimer) clearInterval(hygieneTimer);
     server.close();
     await refineQueue.drain();
     await Promise.all([

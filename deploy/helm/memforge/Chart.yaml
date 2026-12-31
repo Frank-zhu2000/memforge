@@ -2,8 +2,8 @@ apiVersion: v2
 name: memforge
 description: MemForge — Domain-agnostic Agent Memory & Dual-Flywheel RSI Platform (Stateless Multi-Replica HA)
 type: application
-version: 0.1.0
-appVersion: "0.1.0"
+version: 0.2.0
+appVersion: "0.2.0"
 keywords:
   - agent-memory
   - rsi

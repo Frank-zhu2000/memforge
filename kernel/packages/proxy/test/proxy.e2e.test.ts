@@ -875,10 +875,33 @@ describe("MemForge Proxy E2E (real HTTP upstream + real hs-decide mock + real JS
 
     const app = createMemForgeProxyApp({
       upstreamBaseUrl: "http://127.0.0.1:9999",
+      ontologyRsiUrl: "http://127.0.0.1:8790",
       registry,
       piiDefense,
       ledger,
       adminAuthGuard,
+      fetcher: async (url) => {
+        const u = String(url);
+        if (u.endsWith("/hygiene")) {
+          return new Response(
+            JSON.stringify({ domain_id: "sre", dry_run: true, stale_candidates: [], conflict_proposals: [{ id: 1 }] }),
+            { status: 200 },
+          );
+        }
+        if (u.endsWith("/hygiene/gate-conflicts")) {
+          return new Response(
+            JSON.stringify({
+              domain_id: "sre",
+              conflicts_found: 1,
+              applied: true,
+              applied_edge_ids: ["e-weak"],
+              eval_report: { eval_run_id: "eval-hyg-1", passed: true, security_leak_rate: 0 },
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response("{}", { status: 200 });
+      },
     });
 
     // 1. Viewer: allowed on read endpoints, 403 on approve & reload
@@ -940,5 +963,32 @@ describe("MemForge Proxy E2E (real HTTP upstream + real hs-decide mock + real JS
     ) as { events: Array<{ actor: string; action: string }> };
     expect(audit.events[0]?.action).toBe("domain_pack_reload");
     expect(audit.events[0]?.actor).toBe("root-admin");
+
+    // 4. Hygiene RBAC: viewer can run dry_run=true, forbidden on gate-conflicts; admin can gate conflicts & logs audit!
+    const hygViewer = await app.request("/api/panel/hygiene/sre/run?dry_run=true", {
+      method: "POST",
+      headers: { "X-MemForge-Admin-Token": "tok-viewer", "Content-Type": "application/json" },
+      body: JSON.stringify({ dry_run: true }),
+    });
+    expect(hygViewer.status).toBe(200);
+    expect(
+      (
+        await app.request("/api/panel/hygiene/sre/gate-conflicts", {
+          method: "POST",
+          headers: { "X-MemForge-Admin-Token": "tok-viewer", "Content-Type": "application/json" },
+          body: JSON.stringify({ apply_if_passed: true }),
+        })
+      ).status,
+    ).toBe(403);
+
+    const gateAdmin = await app.request("/api/panel/hygiene/sre/gate-conflicts", {
+      method: "POST",
+      headers: { "X-MemForge-Admin-Token": "tok-admin", "Content-Type": "application/json" },
+      body: JSON.stringify({ apply_if_passed: true }),
+    });
+    expect(gateAdmin.status).toBe(200);
+    const gateJson = (await gateAdmin.json()) as { applied: boolean; conflicts_found: number };
+    expect(gateJson.conflicts_found).toBe(1);
+    expect(gateJson.applied).toBe(true);
   });
 });

@@ -32,6 +32,15 @@ export interface MemoryPanelDeps {
   readonly listAsyncJobs?: () => readonly Record<string, unknown>[];
   readonly listCircuitBreakerTrips?: () => readonly Record<string, unknown>[];
   readonly onReloadDomains?: () => Promise<Record<string, unknown>>;
+  readonly onRunHygiene?: (
+    domainId: string,
+    payload: { readonly dry_run: boolean; readonly stale_days?: number },
+  ) => Promise<Record<string, unknown>>;
+  readonly onGateHygieneConflicts?: (
+    domainId: string,
+    payload: { readonly apply_if_passed: boolean },
+  ) => Promise<Record<string, unknown>>;
+  readonly listHygieneReports?: () => readonly Record<string, unknown>[];
   readonly resolvePanelPrincipal?: (c: Context) => { readonly actor: string; readonly role: string };
   readonly auditRecorder?: AdminAuditRecorder;
   readonly eventHub?: PanelEventHub;
@@ -98,6 +107,7 @@ export function mountMemoryPanelRoutes(app: Hono, deps: MemoryPanelDeps): void {
       golden_candidates: listGoldenCandidates(deps.posttrainDir),
       async_jobs: deps.listAsyncJobs ? deps.listAsyncJobs() : [],
       circuit_breaker_trips: deps.listCircuitBreakerTrips ? deps.listCircuitBreakerTrips() : [],
+      hygiene_reports: deps.listHygieneReports ? deps.listHygieneReports() : [],
       audit_logs: auditRecorder.list({ limit: 50 }),
     });
   });
@@ -266,6 +276,97 @@ export function mountMemoryPanelRoutes(app: Hono, deps: MemoryPanelDeps): void {
         },
         422,
       );
+    }
+  });
+
+  app.post("/api/panel/hygiene/:domainId/run", async (c) => {
+    if (!deps.onRunHygiene) {
+      return c.json({ error: "hygiene_unavailable", message: "Ontology-RSI URL is not configured" }, 501);
+    }
+    const domainId = c.req.param("domainId");
+    if (!deps.registry.has(domainId)) {
+      return c.json({ error: "unknown_domain", message: `Domain '${domainId}' not found` }, 404);
+    }
+    const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+    const dryRun = body.dry_run !== false;
+    const staleDays = typeof body.stale_days === "number" ? body.stale_days : undefined;
+    const principal = deps.resolvePanelPrincipal?.(c) ?? { actor: "panel-operator", role: "admin" };
+
+    try {
+      const report = await deps.onRunHygiene(domainId, {
+        dry_run: dryRun,
+        ...(staleDays !== undefined ? { stale_days: staleDays } : {}),
+      });
+      auditRecorder.record({
+        domainId,
+        action: "hygiene_run",
+        actor: principal.actor,
+        targetId: domainId,
+        outcome: "succeeded",
+        detail: {
+          dry_run: dryRun,
+          stale_count: Array.isArray(report.stale_candidates) ? report.stale_candidates.length : 0,
+          conflict_count: Array.isArray(report.conflict_proposals) ? report.conflict_proposals.length : 0,
+          decayed_count: Array.isArray(report.decayed_edge_ids) ? report.decayed_edge_ids.length : 0,
+        },
+      });
+      eventHub.publish("hygiene_report", { kind: "hygiene_run", domain_id: domainId, ...report });
+      return c.json(report, 200);
+    } catch (err) {
+      const msg = (err as Error).message;
+      auditRecorder.record({
+        domainId,
+        action: "hygiene_run",
+        actor: principal.actor,
+        targetId: domainId,
+        outcome: "failed",
+        detail: { error: msg },
+      });
+      return c.json({ error: "hygiene_run_failed", message: msg }, 502);
+    }
+  });
+
+  app.post("/api/panel/hygiene/:domainId/gate-conflicts", async (c) => {
+    if (!deps.onGateHygieneConflicts) {
+      return c.json({ error: "hygiene_unavailable", message: "Ontology-RSI URL is not configured" }, 501);
+    }
+    const domainId = c.req.param("domainId");
+    if (!deps.registry.has(domainId)) {
+      return c.json({ error: "unknown_domain", message: `Domain '${domainId}' not found` }, 404);
+    }
+    const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+    const applyIfPassed = body.apply_if_passed === true;
+    const principal = deps.resolvePanelPrincipal?.(c) ?? { actor: "panel-admin", role: "admin" };
+
+    try {
+      const report = await deps.onGateHygieneConflicts(domainId, { apply_if_passed: applyIfPassed });
+      const evalRep = report.eval_report as { eval_run_id?: string; passed?: boolean } | null | undefined;
+      auditRecorder.record({
+        domainId,
+        action: "hygiene_gate_conflicts",
+        actor: principal.actor,
+        targetId: domainId,
+        outcome: "succeeded",
+        detail: {
+          conflicts_found: report.conflicts_found,
+          applied: report.applied,
+          eval_run_id: evalRep?.eval_run_id ?? null,
+          eval_passed: evalRep?.passed ?? null,
+        },
+      });
+      eventHub.publish("hygiene_report", { kind: "gate_conflicts", domain_id: domainId, ...report });
+      return c.json(report, 200);
+    } catch (err) {
+      const msg = (err as Error).message;
+      auditRecorder.record({
+        domainId,
+        action: "hygiene_gate_conflicts",
+        actor: principal.actor,
+        targetId: domainId,
+        outcome: "failed",
+        detail: { error: msg },
+      });
+      return c.json({ error: "hygiene_gate_failed", message: msg }, 502);
     }
   });
 
