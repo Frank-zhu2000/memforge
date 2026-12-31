@@ -1,4 +1,5 @@
 import type {
+  AdminAuditLogRow,
   AtifLedgerTable,
   AtifTrajectoryRow,
   CasAssetVersionRow,
@@ -11,6 +12,7 @@ export interface LedgerRowByTable {
   readonly decision_gate_logs: DecisionGateLogRow;
   readonly external_reward_events: ExternalRewardEventRow;
   readonly cas_asset_versions: CasAssetVersionRow;
+  readonly admin_audit_logs: AdminAuditLogRow;
 }
 
 export interface LedgerSinkStats {

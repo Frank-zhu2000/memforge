@@ -491,12 +491,18 @@ def main() -> int:
             )
             assert rb_out["status"] == "rolled_back"
 
-            # Verify zero-downtime dual-runtime hot-reload & Prometheus Histogram/ROI metrics
+            # Verify zero-downtime dual-runtime hot-reload, immutable audit log & Prometheus Histogram/ROI metrics
             reload_resp = client.post(f"{proxy_url}/api/panel/domains/reload")
             assert reload_resp.status_code == 200, f"Hot-reload failed: {reload_resp.text}"
             reload_body = reload_resp.json()
             assert reload_body["generation"] == 2
             assert reload_body["ontology_rsi"]["ok"] is True and reload_body["ontology_rsi"]["generation"] == 2
+
+            audit_events = client.get(f"{proxy_url}/api/panel/audit?limit=20").json()["events"]
+            audit_actions = {e["action"] for e in audit_events}
+            assert {"posttrain_approve", "lora_route_update", "lora_route_rollback", "domain_pack_reload"} <= audit_actions, (
+                f"Missing expected immutable audit actions: {audit_actions}"
+            )
 
             prom = client.get(f"{proxy_url}/metrics").text
             assert "# TYPE memforge_proxy_request_duration_ms histogram" in prom

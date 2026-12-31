@@ -17,6 +17,7 @@ import {
   LocalWikiEngine,
 } from "@memforge/knowledge";
 import { AtifLedgerWriter } from "@memforge/ledger";
+import { AdminAuditRecorder, PanelEventHub } from "@memforge/panel";
 import { PiiDefenseEngine } from "@memforge/pii-defense";
 import { createMemForgeProxyApp } from "./app.js";
 import { loadEnvFileSafe } from "./env-loader.js";
@@ -81,16 +82,19 @@ async function main(): Promise<void> {
   const memoryStore = new HierarchicalMemoryStore({ piiDefense, isolationGuard: guard, stateStore });
   const routingTable = new ProxyRoutingTable(guard, { stateStore });
   const refineQueue = new RefineJobQueue({ stateStore });
+  const eventHub = new PanelEventHub();
+  const auditRecorder = new AdminAuditRecorder({ ledger, piiDefense, eventHub, stateStore });
 
-  let hydratedSummary = { casTracks: 0, memoryItems: 0, loraRoutes: 0, refineJobs: 0 };
+  let hydratedSummary = { casTracks: 0, memoryItems: 0, loraRoutes: 0, refineJobs: 0, auditLogs: 0 };
   if (stateStore.kind === "redis") {
-    const [casTracks, memoryItems, loraRoutes, refineJobs] = await Promise.all([
+    const [casTracks, memoryItems, loraRoutes, refineJobs, auditLogs] = await Promise.all([
       casStore.hydrateFromSharedStore(),
       memoryStore.hydrateFromSharedStore(),
       routingTable.hydrateFromSharedStore(),
       refineQueue.hydrateFromSharedStore(),
+      auditRecorder.hydrateFromSharedStore(),
     ]);
-    hydratedSummary = { casTracks, memoryItems, loraRoutes, refineJobs };
+    hydratedSummary = { casTracks, memoryItems, loraRoutes, refineJobs, auditLogs };
   }
   const skillRegistry = new SkillRegistry({ casStore, piiDefense });
 
@@ -174,6 +178,8 @@ async function main(): Promise<void> {
     skillRegistry,
     routingTable,
     refineQueue,
+    eventHub,
+    auditRecorder,
     stateStore,
     toolGateway,
     ontologyRsiUrl,
@@ -210,6 +216,7 @@ async function main(): Promise<void> {
       memoryStore.flushSharedWrites(),
       routingTable.flushSharedWrites(),
       refineQueue.flushSharedWrites(),
+      auditRecorder.flushSharedWrites(),
     ]);
     await otlpExporter.close();
     await ledger.close();

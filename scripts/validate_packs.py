@@ -44,6 +44,7 @@ def check_sql_ddl() -> list[str]:
         "decision_gate_logs",
         "external_reward_events",
         "cas_asset_versions",
+        "admin_audit_logs",
     ]
     errors: list[str] = []
     for tbl in required_tables:
@@ -330,7 +331,7 @@ def main() -> int:
             print(f"  - {err}")
         return 1
 
-    print(f"VALIDATION PASSED: DDL (4 tables), BiTemporal invariants, and {len(pack_dirs)} Domain Packs ({', '.join(p.name for p in pack_dirs)}) verified.")
+    print(f"VALIDATION PASSED: DDL (5 tables), BiTemporal invariants, and {len(pack_dirs)} Domain Packs ({', '.join(p.name for p in pack_dirs)}) verified.")
     return 0
 
 

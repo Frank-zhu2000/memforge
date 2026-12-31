@@ -17,6 +17,7 @@ export class JsonlAtifSink implements LedgerSink {
     decision_gate_logs: [],
     external_reward_events: [],
     cas_asset_versions: [],
+    admin_audit_logs: [],
   };
   private flushedRows = 0;
   private closed = false;
@@ -92,6 +93,7 @@ export class MemoryAtifSink implements LedgerSink {
     decision_gate_logs: [],
     external_reward_events: [],
     cas_asset_versions: [],
+    admin_audit_logs: [],
   };
 
   enqueue<T extends AtifLedgerTable>(table: T, row: LedgerRowByTable[T]): void {

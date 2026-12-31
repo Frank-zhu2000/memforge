@@ -44,7 +44,7 @@ export class RefineJobQueue {
   private readonly stateStore: SharedStateStore | undefined;
   private readonly distributedLockTtlMs: number;
   private readonly pendingSharedWrites = new Set<Promise<void>>();
-  private readonly onStatusChange: ((job: AsyncFlywheelJob) => void) | undefined;
+  private onStatusChange: ((job: AsyncFlywheelJob) => void) | undefined;
 
   constructor(opts: RefineJobQueueOptions = {}) {
     this.maxHistory = Math.max(20, opts.maxHistory ?? 200);
@@ -52,6 +52,10 @@ export class RefineJobQueue {
     this.stateStore = opts.stateStore;
     this.distributedLockTtlMs = Math.max(2_000, opts.distributedLockTtlMs ?? 60_000);
     this.onStatusChange = opts.onStatusChange;
+  }
+
+  setStatusListener(listener: ((job: AsyncFlywheelJob) => void) | undefined): void {
+    this.onStatusChange = listener;
   }
 
   private persistJob(job: AsyncFlywheelJob): void {

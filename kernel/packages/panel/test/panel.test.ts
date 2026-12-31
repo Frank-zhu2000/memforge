@@ -130,6 +130,9 @@ describe("@memforge/panel — Control Console & Native Approval Bridge", () => {
       expect(html).toContain('id="diff-filter"');
       expect(html).toContain('id="versions-dialog"');
       expect(html).toContain('id="golden-tbody"');
+      expect(html).toContain('id="audit-tbody"');
+      expect(html).toContain('id="sse-status"');
+      expect(html).toContain('new EventSource("/api/panel/events")');
 
       // 2. Overview JSON includes real packs, frozen posttrain run with rich diffs & golden candidates
       const ovResp = await app.request("/api/panel/overview");
@@ -182,6 +185,40 @@ describe("@memforge/panel — Control Console & Native Approval Bridge", () => {
         }),
       });
       expect(tamperResp.status).toBe(409);
+
+      // 5. Immutable audit log API recorded all 3 admin actions (reject golden, approve posttrain, failed tampered approve)
+      const auditResp = await app.request("/api/panel/audit?limit=10");
+      expect(auditResp.status).toBe(200);
+      const auditData = (await auditResp.json()) as {
+        events: Array<{ action: string; outcome: string; approval_ref: string; target_id: string }>;
+      };
+      expect(auditData.events.length).toBe(3);
+      expect(auditData.events[0]?.action).toBe("posttrain_approve");
+      expect(auditData.events[0]?.outcome).toBe("failed");
+      expect(auditData.events[1]?.action).toBe("posttrain_approve");
+      expect(auditData.events[1]?.outcome).toBe("succeeded");
+      expect(auditData.events[1]?.approval_ref).toBe("APPR-PANEL-01");
+      expect(auditData.events[2]?.action).toBe("golden_reject");
+
+      // 6. SSE /api/panel/events emits connected frame + replays missed audit_log events via Last-Event-ID!
+      const sseResp = await app.request("/api/panel/events", {
+        headers: { "Last-Event-ID": "1" },
+      });
+      expect(sseResp.status).toBe(200);
+      expect(sseResp.headers.get("content-type")).toContain("text/event-stream");
+      const reader = sseResp.body!.getReader();
+      const decoder = new TextDecoder();
+      let sseText = "";
+      for (let i = 0; i < 3; i += 1) {
+        const chunk = await reader.read();
+        if (chunk.done) break;
+        sseText += decoder.decode(chunk.value, { stream: true });
+        if (sseText.includes("event: audit_log")) break;
+      }
+      await reader.cancel();
+      expect(sseText).toContain("event: connected");
+      expect(sseText).toContain("event: audit_log");
+      expect(sseText).toContain("APPR-PANEL-01");
     } finally {
       rmSync(tmpPostTrain, { recursive: true, force: true });
     }
