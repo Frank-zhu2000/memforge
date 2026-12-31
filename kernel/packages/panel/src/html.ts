@@ -579,7 +579,11 @@ export function renderMemoryPanelHtml(): string {
     <section class="panel-view" id="view-cas">
       <div class="section-head">
         <h2>CAS Asset Versions &amp; 1-Second Rollback</h2>
-        <button type="button" class="btn btn-primary" id="trigger-refine-btn">Run /refine</button>
+        <div class="inline-actions">
+          <button type="button" class="btn" id="run-hygiene-btn">Run hygiene</button>
+          <button type="button" class="btn" id="gate-conflicts-btn">Gate conflicts</button>
+          <button type="button" class="btn btn-primary" id="trigger-refine-btn">Run /refine</button>
+        </div>
       </div>
       <div tabindex="0" role="region" aria-labelledby="cap-cas" class="table-wrapper">
         <table>
@@ -1254,6 +1258,60 @@ export function renderMemoryPanelHtml(): string {
             await loadOverview();
           },
         });
+      } else if (btn.id === "run-hygiene-btn") {
+        const dom = $("domain-filter").value || (state.domains[0] && state.domains[0].domain_id) || "";
+        openConfirm({
+          title: "Run bi-temporal graph hygiene",
+          desc: "Inspects stale low-evidence edges, duplicate entities, and conflicting facts for " + dom + ".",
+          fields: [
+            { id: "domain", label: "Domain ID", value: dom },
+            { id: "dryrun", label: "Dry-run only (do not soft-decay stale edges)", type: "checkbox", checked: true },
+          ],
+          confirmLabel: "Run hygiene",
+          onConfirm: async () => {
+            const d = $("fld-domain").value.trim();
+            const dry_run = Boolean($("fld-dryrun")?.checked);
+            const r = await fetch("/api/panel/hygiene/" + encodeURIComponent(d) + "/run" + (dry_run ? "?dry_run=true" : ""), {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ dry_run }),
+            });
+            const body = await r.json();
+            showToast(
+              r.ok
+                ? d + " hygiene: stale=" + (body.stale_candidates?.length ?? 0) + ", conflicts=" + (body.conflict_proposals?.length ?? 0)
+                : "Hygiene failed: " + (body.message || r.status),
+            );
+            await loadOverview();
+          },
+        });
+      } else if (btn.id === "gate-conflicts-btn") {
+        const dom = $("domain-filter").value || (state.domains[0] && state.domains[0].domain_id) || "";
+        openConfirm({
+          title: "Gate conflict proposals in Clone Sandbox",
+          desc: "Submits detected active edge conflicts to FalkorDB GRAPH.COPY regression gate before invalidating.",
+          fields: [
+            { id: "domain", label: "Domain ID", value: dom },
+            { id: "apply", label: "Apply invalidations if clone-sandbox gate passes (0% leak)", type: "checkbox", checked: false },
+          ],
+          confirmLabel: "Run sandbox gate",
+          onConfirm: async () => {
+            const d = $("fld-domain").value.trim();
+            const apply_if_passed = Boolean($("fld-apply")?.checked);
+            const r = await fetch("/api/panel/hygiene/" + encodeURIComponent(d) + "/gate-conflicts", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ apply_if_passed }),
+            });
+            const body = await r.json();
+            showToast(
+              r.ok
+                ? d + " conflicts=" + body.conflicts_found + ", applied=" + body.applied
+                : "Gate failed: " + (body.message || r.status),
+            );
+            await loadOverview();
+          },
+        });
       } else if (btn.id === "reload-packs-btn") {
         openConfirm({
           title: "Hot-reload Domain Packs",
@@ -1409,6 +1467,13 @@ export function renderMemoryPanelHtml(): string {
         scheduleLiveRefresh();
       });
       es.addEventListener("audit_log", () => {
+        scheduleLiveRefresh();
+      });
+      es.addEventListener("hygiene_report", (ev) => {
+        try {
+          const d = JSON.parse(ev.data);
+          showToast("Hygiene update: " + d.domain_id);
+        } catch {}
         scheduleLiveRefresh();
       });
       es.onerror = () => {

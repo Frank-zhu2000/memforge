@@ -1,0 +1,34 @@
+{{- if .Values.hygieneCron.enabled }}
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ .Release.Name }}-hygiene-scheduler
+  labels:
+    app.kubernetes.io/name: memforge-hygiene
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  schedule: {{ .Values.hygieneCron.schedule | quote }}
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      template:
+        spec:
+          restartPolicy: OnFailure
+          containers:
+            - name: hygiene-runner
+              image: {{ .Values.hygieneCron.image | quote }}
+              command:
+                - /bin/sh
+                - -c
+                - |
+                  set -eu
+                  for dom in {{ join " " .Values.hygieneCron.domains }}; do
+                    echo "Running dry_run hygiene for domain=${dom}"
+                    wget -qO- --header="Content-Type: application/json" \
+                      --post-data='{"dry_run":true,"stale_days":{{ .Values.hygieneCron.staleDays }}}' \
+                      "http://{{ .Release.Name }}-ontology-rsi:{{ .Values.ontologyRsi.port }}/v1/domains/${dom}/hygiene"
+                    echo ""
+                  done
+{{- end }}

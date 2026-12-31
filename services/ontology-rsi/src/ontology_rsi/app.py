@@ -95,6 +95,13 @@ class HygieneHttpPayload(BaseModel):
     as_of: datetime | None = None
 
 
+class HygieneGateConflictsHttpPayload(BaseModel):
+    apply_if_passed: bool = False
+    stale_days: int = Field(default=90, ge=1, le=3650)
+    eval_mode: Literal["deterministic", "llm_judge"] = "deterministic"
+    as_of: datetime | None = None
+
+
 def create_ontology_rsi_app(
     *,
     repo_root: Path | None = None,
@@ -431,6 +438,75 @@ def create_ontology_rsi_app(
             dedup_threshold=payload.dedup_threshold,
         )
         return hygiene_report_to_dict(report)
+
+    @app.post("/v1/domains/{domain_id}/hygiene/gate-conflicts")
+    def gate_hygiene_conflicts(
+        domain_id: str,
+        payload: HygieneGateConflictsHttpPayload,
+    ) -> dict[str, Any]:
+        if not registry.has(domain_id):
+            raise HTTPException(status_code=403, detail=f"Unknown domain_id '{domain_id}'")
+        now = payload.as_of or utc_now()
+        report = hygiene_engine.run(
+            domain_id=domain_id,
+            as_of=now,
+            dry_run=True,
+            stale_days=payload.stale_days,
+        )
+        if not report.conflict_proposals:
+            return {
+                "domain_id": domain_id,
+                "as_of": now.isoformat(),
+                "conflicts_found": 0,
+                "applied": False,
+                "applied_edge_ids": [],
+                "eval_report": None,
+            }
+
+        invalidation_specs = tuple(
+            CandidateInvalidationSpec(
+                edge_uuid=str(p.recommended_invalidation["edge_uuid"]),
+                invalid_at=now,
+                reason=str(p.recommended_invalidation["reason"]),
+            )
+            for p in report.conflict_proposals
+        )
+        eval_report = eval_gate.run_gate(
+            EvalGateInput(
+                domain_id=domain_id,
+                candidate_asset_id=f"hygiene-conflicts-{domain_id}",
+                trigger_reason="hygiene_conflict_resolution",
+                candidate_invalidations=invalidation_specs,
+                eval_mode=payload.eval_mode,
+            )
+        )
+
+        applied_edge_ids: list[str] = []
+        if payload.apply_if_passed and eval_report.passed and eval_report.security_leak_rate == 0.0:
+            for spec in invalidation_specs:
+                updated = graph_store.invalidate_edge(
+                    domain_id=domain_id,
+                    edge_uuid=spec.edge_uuid,
+                    invalid_at=spec.invalid_at,
+                    expired_at=now,
+                    trace_id=eval_report.eval_run_id,
+                    reason=spec.reason,
+                )
+                if updated is not None:
+                    applied_edge_ids.append(updated.uuid)
+                    if resolved_falkor is not None and resolved_falkor.sync_cypher:
+                        resolved_falkor.sync_edge(domain_id, updated)
+            if applied_edge_ids and (resolved_falkor is None or not resolved_falkor.sync_cypher):
+                graph_store.save_snapshot()
+
+        return {
+            "domain_id": domain_id,
+            "as_of": now.isoformat(),
+            "conflicts_found": len(report.conflict_proposals),
+            "applied": len(applied_edge_ids) > 0,
+            "applied_edge_ids": applied_edge_ids,
+            "eval_report": asdict(eval_report),
+        }
 
     return app
 

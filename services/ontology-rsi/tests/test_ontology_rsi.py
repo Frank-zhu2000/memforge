@@ -774,6 +774,27 @@ def test_memory_hygiene_stale_decay_duplicate_entities_and_conflict_proposals() 
     ).json()
     assert "edge-stale-1" not in q_now["used_edge_ids"]
 
+    # 4. Gate conflict proposals through Clone Sandbox & apply verified invalidation
+    gated = client.post(
+        "/v1/domains/sre/hygiene/gate-conflicts",
+        json={"apply_if_passed": True, "as_of": t_now.isoformat()},
+    )
+    assert gated.status_code == 200
+    g_body = gated.json()
+    assert g_body["conflicts_found"] == 1
+    assert g_body["eval_report"]["passed"] is True
+    assert g_body["eval_report"]["security_leak_rate"] == 0.0
+    assert g_body["applied"] is True
+    assert g_body["applied_edge_ids"] == ["edge-conflict-weak"]
+
+    # Conflict weak edge is now invalidated post-hygiene, while strong edge stays active!
+    q_post_conflict = client.post(
+        "/v1/domains/sre/query",
+        json={"query": "连接池满时", "as_of": "2026-12-05T00:00:00Z"},
+    ).json()
+    assert "edge-conflict-strong" in q_post_conflict["used_edge_ids"]
+    assert "edge-conflict-weak" not in q_post_conflict["used_edge_ids"]
+
 
 
 
