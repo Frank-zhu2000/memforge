@@ -179,6 +179,8 @@ def main() -> int:
     mock_srv = start_mock_llm_and_decision_server(mock_port)
     ont_proc: subprocess.Popen[str] | None = None
     proxy_proc: subprocess.Popen[str] | None = None
+    ont_log_f = (tmp_dir / "ontology-rsi.log").open("w", encoding="utf-8")
+    proxy_log_f = (tmp_dir / "kernel-proxy.log").open("w", encoding="utf-8")
 
     try:
         print(f"[1/6] Booting REAL services/ontology-rsi on :{ont_port} and kernel/proxy on :{proxy_port} ...")
@@ -196,8 +198,8 @@ def main() -> int:
             ],
             cwd=str(ROOT / "services" / "ontology-rsi"),
             env=base_env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            stdout=ont_log_f,
+            stderr=subprocess.STDOUT,
             text=True,
         )
 
@@ -205,8 +207,8 @@ def main() -> int:
             ["node", "--import", "tsx/esm", "packages/proxy/src/server.ts"],
             cwd=str(ROOT / "kernel"),
             env=base_env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            stdout=proxy_log_f,
+            stderr=subprocess.STDOUT,
             text=True,
         )
 
@@ -489,6 +491,19 @@ def main() -> int:
             )
             assert rb_out["status"] == "rolled_back"
 
+            # Verify zero-downtime dual-runtime hot-reload & Prometheus Histogram/ROI metrics
+            reload_resp = client.post(f"{proxy_url}/api/panel/domains/reload")
+            assert reload_resp.status_code == 200, f"Hot-reload failed: {reload_resp.text}"
+            reload_body = reload_resp.json()
+            assert reload_body["generation"] == 2
+            assert reload_body["ontology_rsi"]["ok"] is True and reload_body["ontology_rsi"]["generation"] == 2
+
+            prom = client.get(f"{proxy_url}/metrics").text
+            assert "# TYPE memforge_proxy_request_duration_ms histogram" in prom
+            assert "memforge_proxy_request_duration_ms_bucket{" in prom
+            assert "memforge_proxy_tokens_total{" in prom
+            assert "memforge_domain_pack_generation 2" in prom
+
         print("[6/6] LIVE CROSS-PROCESS DUAL-FLYWHEEL E2E PASSED 100%!")
         return 0
     finally:
@@ -500,6 +515,8 @@ def main() -> int:
                     proc.wait(timeout=5)
                 except subprocess.TimeoutExpired:
                     proc.kill()
+        ont_log_f.close()
+        proxy_log_f.close()
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 

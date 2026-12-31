@@ -608,4 +608,44 @@ def test_falkordb_cypher_pushdown_vector_index_and_stateless_hydration() -> None
     assert any("db.idx.vector.queryNodes" in q for q in fake_db.queries)
 
 
+def test_atomic_domain_pack_hot_reload_and_fail_closed_protection(tmp_path: Path, monkeypatch: Any) -> None:
+    import shutil
+
+    # Create isolated repo copy with real shared contracts + pack-sre
+    shutil.copytree(REPO_ROOT / "shared", tmp_path / "shared")
+    shutil.copytree(REPO_ROOT / "domain-packs" / "pack-sre", tmp_path / "domain-packs" / "pack-sre")
+
+    monkeypatch.setenv("MEMFORGE_PANEL_ADMIN_TOKEN", "ont-reload-secret")
+    app = create_ontology_rsi_app(repo_root=tmp_path)
+    client = TestClient(app)
+
+    h1 = client.get("/health").json()
+    assert h1["pack_generation"] == 1
+    assert h1["domains"] == ["sre"]
+
+    # Unauthenticated reload rejected 401 when admin token is configured
+    assert client.post("/v1/admin/reload-packs").status_code == 401
+
+    # Add pack-engineering and hot-reload atomically
+    shutil.copytree(REPO_ROOT / "domain-packs" / "pack-engineering", tmp_path / "domain-packs" / "pack-engineering")
+    r_ok = client.post("/v1/admin/reload-packs", headers={"X-MemForge-Admin-Token": "ont-reload-secret"})
+    assert r_ok.status_code == 200
+    body = r_ok.json()
+    assert body["generation"] == 2
+    assert body["added"] == ["engineering"]
+    assert sorted(body["domains"]) == ["engineering", "sre"]
+
+    # Introduce broken pack -> fail-closed 422, active domains & generation remain untouched!
+    broken_dir = tmp_path / "domain-packs" / "pack-broken"
+    broken_dir.mkdir(parents=True)
+    (broken_dir / "pack.yaml").write_text("not_a_valid_pack: [::broken\n", encoding="utf-8")
+
+    r_bad = client.post("/v1/admin/reload-packs", headers={"X-MemForge-Admin-Token": "ont-reload-secret"})
+    assert r_bad.status_code == 422
+    h_after = client.get("/health").json()
+    assert h_after["pack_generation"] == 2
+    assert sorted(h_after["domains"]) == ["engineering", "sre"]
+
+
+
 

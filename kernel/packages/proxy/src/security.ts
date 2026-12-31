@@ -1,4 +1,5 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
+import type { SharedStateStore } from "@memforge/core";
 
 /**
  * Multi-Tenant Authentication (API Key + Stateless HS256 JWT) and Per-Domain RPM Rate Limiter.
@@ -239,18 +240,55 @@ export interface RateLimitVerdict {
   readonly retryAfterSec: number;
 }
 
-/** Sliding 60-second window per-(domain, tenant) RPM rate limiter. */
+/** Sliding 60-second window per-(domain, tenant) RPM rate limiter (local or distributed via SharedStateStore). */
 export class DomainRateLimiter {
   private readonly hits = new Map<string, number[]>();
+  private readonly stateStore: SharedStateStore | undefined;
   readonly defaultRpmLimit: number;
 
-  constructor(defaultRpmLimit = 0) {
+  constructor(defaultRpmLimit = 0, opts?: { readonly stateStore?: SharedStateStore }) {
     this.defaultRpmLimit = Math.max(0, Math.floor(defaultRpmLimit));
+    this.stateStore = opts?.stateStore;
   }
 
-  static fromEnv(env: Readonly<Record<string, string | undefined>> = process.env): DomainRateLimiter {
+  static fromEnv(
+    env: Readonly<Record<string, string | undefined>> = process.env,
+    opts?: { readonly stateStore?: SharedStateStore },
+  ): DomainRateLimiter {
     const raw = Number(env.MEMFORGE_DOMAIN_RPM_LIMIT ?? "0");
-    return new DomainRateLimiter(Number.isFinite(raw) && raw > 0 ? raw : 0);
+    return new DomainRateLimiter(Number.isFinite(raw) && raw > 0 ? raw : 0, opts);
+  }
+
+  /** Distributed cluster-wide check when Redis SharedStateStore is attached; fail-soft to local window. */
+  async checkDistributed(input: {
+    readonly domainId: string;
+    readonly tenantId: string;
+    readonly overrideRpm?: number | null;
+    readonly nowMs?: number;
+  }): Promise<RateLimitVerdict> {
+    const limit = input.overrideRpm && input.overrideRpm > 0 ? input.overrideRpm : this.defaultRpmLimit;
+    if (limit <= 0) {
+      return { allowed: true, limit: 0, remaining: 0, retryAfterSec: 0 };
+    }
+    if (this.stateStore) {
+      try {
+        const res = await this.stateStore.checkSlidingWindow({
+          key: `${input.domainId}::${input.tenantId}`,
+          windowMs: 60_000,
+          limit,
+          ...(input.nowMs !== undefined ? { nowMs: input.nowMs } : {}),
+        });
+        return {
+          allowed: res.allowed,
+          limit,
+          remaining: res.allowed ? Math.max(0, limit - res.count) : 0,
+          retryAfterSec: res.retryAfterSec,
+        };
+      } catch {
+        // Fail-soft to local sliding window if Redis transiently blips
+      }
+    }
+    return this.check(input);
   }
 
   check(input: {

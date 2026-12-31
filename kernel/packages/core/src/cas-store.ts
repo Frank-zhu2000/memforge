@@ -6,6 +6,7 @@ import type {
   Sha256Hex,
 } from "@memforge/contracts";
 import { formatClickHouseUtc, sha256Hex, type AtifLedgerWriter } from "@memforge/ledger";
+import type { SharedStateStore } from "./state-store.js";
 
 export type CasAssetType = CasAssetVersionRow["asset_type"];
 export type CasAssetStatus = CasAssetVersionRow["status"];
@@ -71,9 +72,16 @@ export class CasAssetStore {
   private readonly tracks = new Map<string, AssetTrack>();
   private readonly ledger: AtifLedgerWriter | undefined;
   private readonly stateFilePath: string | undefined;
+  private readonly stateStore: SharedStateStore | undefined;
+  private readonly pendingSharedWrites = new Set<Promise<void>>();
 
-  constructor(opts?: { ledger?: AtifLedgerWriter; stateFilePath?: string }) {
+  constructor(opts?: {
+    ledger?: AtifLedgerWriter;
+    stateFilePath?: string;
+    stateStore?: SharedStateStore;
+  }) {
     this.ledger = opts?.ledger;
+    this.stateStore = opts?.stateStore;
     this.stateFilePath = opts?.stateFilePath ? path.resolve(opts.stateFilePath) : undefined;
     if (this.stateFilePath && existsSync(this.stateFilePath)) {
       const parsed = JSON.parse(readFileSync(this.stateFilePath, "utf8")) as PersistedCasState;
@@ -87,13 +95,70 @@ export class CasAssetStore {
     return `${domainId}::${assetType}::${assetId}`;
   }
 
-  private persistState(): void {
-    if (!this.stateFilePath) return;
-    mkdirSync(path.dirname(this.stateFilePath), { recursive: true });
-    const serialized: PersistedCasState = {
-      tracks: Object.fromEntries(this.tracks.entries()),
-    };
-    writeFileSync(this.stateFilePath, JSON.stringify(serialized, null, 2), "utf8");
+  private persistState(changedTrackKey?: string): void {
+    if (this.stateFilePath) {
+      mkdirSync(path.dirname(this.stateFilePath), { recursive: true });
+      const serialized: PersistedCasState = {
+        tracks: Object.fromEntries(this.tracks.entries()),
+      };
+      writeFileSync(this.stateFilePath, JSON.stringify(serialized, null, 2), "utf8");
+    }
+    if (this.stateStore && changedTrackKey) {
+      const track = this.tracks.get(changedTrackKey);
+      if (track) {
+        const p = this.stateStore
+          .hset("cas:tracks", changedTrackKey, JSON.stringify(track))
+          .catch(() => undefined)
+          .finally(() => {
+            this.pendingSharedWrites.delete(p);
+          });
+        this.pendingSharedWrites.add(p);
+      }
+    }
+  }
+
+  /** Hydrates all CAS asset tracks from the shared Redis/StateStore for stateless replica startup. */
+  async hydrateFromSharedStore(): Promise<number> {
+    if (!this.stateStore) return 0;
+    const raw = await this.stateStore.hgetall("cas:tracks");
+    let count = 0;
+    for (const [k, jsonStr] of Object.entries(raw)) {
+      try {
+        const track = JSON.parse(jsonStr) as AssetTrack;
+        if (track && Array.isArray(track.versions)) {
+          this.tracks.set(k, track);
+          count += 1;
+        }
+      } catch {
+        // Ignore malformed entries
+      }
+    }
+    return count;
+  }
+
+  /** Refreshes a single track from SharedStateStore before CAS writes in multi-replica clusters. */
+  async syncTrackFromSharedStore(input: {
+    domainId: DomainId;
+    assetType: CasAssetType;
+    assetId: string;
+  }): Promise<void> {
+    if (!this.stateStore) return;
+    const key = CasAssetStore.trackKey(input.domainId, input.assetType, input.assetId);
+    const jsonStr = await this.stateStore.hget("cas:tracks", key);
+    if (!jsonStr) return;
+    try {
+      const track = JSON.parse(jsonStr) as AssetTrack;
+      if (track && Array.isArray(track.versions)) {
+        this.tracks.set(key, track);
+      }
+    } catch {
+      // Ignore malformed entries
+    }
+  }
+
+  /** Awaits all in-flight write-through writes to SharedStateStore. */
+  async flushSharedWrites(): Promise<void> {
+    await Promise.allSettled([...this.pendingSharedWrites]);
   }
 
   private emitLedger(record: StoredAssetVersion): void {
@@ -225,7 +290,7 @@ export class CasAssetStore {
 
     track.versions.push(candidate);
     this.emitLedger(candidate);
-    this.persistState();
+    this.persistState(key);
     return candidate;
   }
 
@@ -267,7 +332,7 @@ export class CasAssetStore {
       };
       track.versions[idx] = rejected;
       this.emitLedger(rejected);
-      this.persistState();
+      this.persistState(key);
       return rejected;
     }
 
@@ -296,7 +361,7 @@ export class CasAssetStore {
       track.activeVersion = promoted.version;
     }
     this.emitLedger(promoted);
-    this.persistState();
+    this.persistState(key);
     return promoted;
   }
 
@@ -351,7 +416,7 @@ export class CasAssetStore {
 
     this.emitLedger(rolledBackRecord);
     this.emitLedger(restoredRecord);
-    this.persistState();
+    this.persistState(key);
 
     return { rolledBackFrom: rolledBackRecord, restoredActive: restoredRecord };
   }

@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import type { DomainId } from "@memforge/contracts";
+import type { SharedStateStore } from "@memforge/core";
 import type { DomainIsolationGuard } from "@memforge/domain-pack";
 
 export type RolloutStage = "off" | "shadow" | "canary" | "full";
@@ -36,11 +37,52 @@ function deterministicBucket(seed: string): number {
  */
 export class ProxyRoutingTable {
   private readonly routes = new Map<string, LoraRouteEntry>();
+  private readonly stateStore: SharedStateStore | undefined;
+  private readonly pendingSharedWrites = new Set<Promise<void>>();
 
-  constructor(private readonly isolationGuard: DomainIsolationGuard) {}
+  constructor(
+    private readonly isolationGuard: DomainIsolationGuard,
+    opts?: { readonly stateStore?: SharedStateStore },
+  ) {
+    this.stateStore = opts?.stateStore;
+  }
 
   private static routeKey(domainId: string, slotId: string): string {
     return `${domainId}::${slotId}`;
+  }
+
+  private persistRoute(key: string, entry: LoraRouteEntry): void {
+    if (!this.stateStore) return;
+    const p = this.stateStore
+      .hset("proxy:routes", key, JSON.stringify(entry))
+      .catch(() => undefined)
+      .finally(() => {
+        this.pendingSharedWrites.delete(p);
+      });
+    this.pendingSharedWrites.add(p);
+  }
+
+  /** Hydrates all LoRA routes from SharedStateStore for multi-replica cluster consistency. */
+  async hydrateFromSharedStore(): Promise<number> {
+    if (!this.stateStore) return 0;
+    const raw = await this.stateStore.hgetall("proxy:routes");
+    let count = 0;
+    for (const [k, jsonStr] of Object.entries(raw)) {
+      try {
+        const entry = JSON.parse(jsonStr) as LoraRouteEntry;
+        if (entry && entry.domainId && entry.slotId) {
+          this.routes.set(k, entry);
+          count += 1;
+        }
+      } catch {
+        // Ignore malformed entries
+      }
+    }
+    return count;
+  }
+
+  async flushSharedWrites(): Promise<void> {
+    await Promise.allSettled([...this.pendingSharedWrites]);
   }
 
   upsertRoute(entry: Omit<LoraRouteEntry, "canaryPercent"> & { readonly canaryPercent?: number }): LoraRouteEntry {
@@ -51,16 +93,20 @@ export class ProxyRoutingTable {
     });
     const canaryPercent = Math.min(100, Math.max(0, Math.round(entry.canaryPercent ?? 0)));
     const normalized: LoraRouteEntry = { ...entry, canaryPercent };
-    this.routes.set(ProxyRoutingTable.routeKey(entry.domainId, entry.slotId), normalized);
+    const key = ProxyRoutingTable.routeKey(entry.domainId, entry.slotId);
+    this.routes.set(key, normalized);
+    this.persistRoute(key, normalized);
     return normalized;
   }
 
-  /** Instant rollback: drops domain LoRA slot traffic to 0% immediately. */
+  /** Instant rollback: drops domain LoRA slot traffic to 0% immediately across local & shared store. */
   rollback(domainId: string, slotId: string): boolean {
     const key = ProxyRoutingTable.routeKey(domainId, slotId);
     const existing = this.routes.get(key);
     if (!existing) return false;
-    this.routes.set(key, { ...existing, stage: "off", canaryPercent: 0 });
+    const updated: LoraRouteEntry = { ...existing, stage: "off", canaryPercent: 0 };
+    this.routes.set(key, updated);
+    this.persistRoute(key, updated);
     return true;
   }
 

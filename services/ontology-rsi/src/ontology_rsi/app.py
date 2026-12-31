@@ -12,13 +12,14 @@ Exposes domain-agnostic endpoints:
 
 from __future__ import annotations
 
+import hmac
 import os
 from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, Header, HTTPException
 from pydantic import BaseModel, Field, ValidationError
 
 from shared.contracts.bitemporal_edge import utc_now
@@ -108,8 +109,13 @@ def create_ontology_rsi_app(
         embedder=active_embedder,
         reranker=active_reranker,
     )
-    entity_classes_by_domain = {p.domain_id: p.entity_classes for p in registry.list_packs()}
-    edge_class_by_domain = {p.domain_id: p.edge_class for p in registry.list_packs()}
+    def current_entity_classes() -> dict[str, dict[str, Any]]:
+        return {p.domain_id: p.entity_classes for p in registry.list_packs()}
+
+    def current_edge_classes() -> dict[str, Any]:
+        return {p.domain_id: p.edge_class for p in registry.list_packs()}
+
+    admin_token = os.environ.get("MEMFORGE_PANEL_ADMIN_TOKEN", "").strip()
 
     resolved_falkor = falkordb_bridge
     if resolved_falkor is None:
@@ -131,13 +137,13 @@ def create_ontology_rsi_app(
     if resolved_falkor is not None and resolved_falkor.sync_cypher:
         hydrated_from_falkordb = resolved_falkor.hydrate_store(
             graph_store,
-            entity_classes_by_domain=entity_classes_by_domain,
-            edge_class_by_domain=edge_class_by_domain,
+            entity_classes_by_domain=current_entity_classes(),
+            edge_class_by_domain=current_edge_classes(),
         )
     elif store is None and snapshot_path is not None and snapshot_path.is_file():
         graph_store.load_snapshot(
-            entity_classes_by_domain=entity_classes_by_domain,
-            edge_class_by_domain=edge_class_by_domain,
+            entity_classes_by_domain=current_entity_classes(),
+            edge_class_by_domain=current_edge_classes(),
         )
     feedback_processor = TraceFeedbackProcessor(graph_store)
 
@@ -170,8 +176,31 @@ def create_ontology_rsi_app(
             "rerank_model": active_reranker.model if active_reranker is not None else None,
             "judge_enabled": active_judge is not None,
             "judge_model": active_judge.judge_model if active_judge is not None else None,
+            "pack_generation": registry.generation,
+            "pack_reloaded_at": registry.last_reloaded_at,
             "domains": [p.domain_id for p in registry.list_packs()],
         }
+
+    @app.post("/v1/admin/reload-packs")
+    def reload_domain_packs(
+        x_memforge_admin_token: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        if admin_token:
+            candidate = (x_memforge_admin_token or "").strip()
+            if not candidate or not hmac.compare_digest(candidate, admin_token):
+                raise HTTPException(status_code=401, detail="Valid X-MemForge-Admin-Token required")
+        try:
+            return registry.reload_from_repo(resolved_root)
+        except Exception as exc:
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "error": "ontology_pack_reload_failed",
+                    "message": str(exc),
+                    "active_generation": registry.generation,
+                    "active_domains": [p.domain_id for p in registry.list_packs()],
+                },
+            ) from exc
 
     @app.get("/v1/domains")
     def list_domains() -> dict[str, Any]:
@@ -296,8 +325,8 @@ def create_ontology_rsi_app(
             relations=set(payload.relations) if payload.relations else None,
             extra_readable_domains=tuple(payload.include_cross_domain_from),
             falkordb_bridge=resolved_falkor,
-            entity_classes_by_domain=entity_classes_by_domain,
-            edge_class_by_domain=edge_class_by_domain,
+            entity_classes_by_domain=current_entity_classes(),
+            edge_class_by_domain=current_edge_classes(),
         )
 
         return {

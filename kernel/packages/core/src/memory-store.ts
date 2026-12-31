@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { DomainId } from "@memforge/contracts";
 import type { DomainIsolationGuard } from "@memforge/domain-pack";
 import type { PiiDefenseEngine } from "@memforge/pii-defense";
+import type { SharedStateStore } from "./state-store.js";
 
 /**
  * 4-Level ACL & L0-L3 Hierarchical Memory Store (aligned with TencentDB-Agent-Memory MIT
@@ -103,13 +104,41 @@ function estimateTokens(text: string): number {
 
 export class HierarchicalMemoryStore {
   private readonly items: MemoryItem[] = [];
+  private readonly itemIds = new Set<string>();
+  private readonly pendingSharedWrites = new Set<Promise<void>>();
 
   constructor(
     private readonly deps: {
       readonly piiDefense: PiiDefenseEngine;
       readonly isolationGuard?: DomainIsolationGuard;
+      readonly stateStore?: SharedStateStore;
     },
   ) {}
+
+  /** Hydrates all L0-L3 memory items from SharedStateStore on stateless replica startup. */
+  async hydrateFromSharedStore(): Promise<number> {
+    if (!this.deps.stateStore) return 0;
+    const raw = await this.deps.stateStore.hgetall("memory:items");
+    let count = 0;
+    for (const jsonStr of Object.values(raw)) {
+      try {
+        const rec = JSON.parse(jsonStr) as MemoryItem;
+        if (rec && typeof rec.id === "string" && !this.itemIds.has(rec.id)) {
+          this.itemIds.add(rec.id);
+          this.items.push(rec);
+          count += 1;
+        }
+      } catch {
+        // Ignore malformed entries
+      }
+    }
+    return count;
+  }
+
+  /** Awaits all in-flight write-through writes to SharedStateStore. */
+  async flushSharedWrites(): Promise<void> {
+    await Promise.allSettled([...this.pendingSharedWrites]);
+  }
 
   /**
    * Stores a memory record across L0-L3 after mandatory PII front-door screening.
@@ -155,7 +184,17 @@ export class HierarchicalMemoryStore {
       updatedAtIso: nowIso,
       ...(input.sourceTraceId ? { sourceTraceId: input.sourceTraceId } : {}),
     };
+    this.itemIds.add(record.id);
     this.items.push(record);
+    if (this.deps.stateStore) {
+      const p = this.deps.stateStore
+        .hset("memory:items", record.id, JSON.stringify(record))
+        .catch(() => undefined)
+        .finally(() => {
+          this.pendingSharedWrites.delete(p);
+        });
+      this.pendingSharedWrites.add(p);
+    }
     return record;
   }
 

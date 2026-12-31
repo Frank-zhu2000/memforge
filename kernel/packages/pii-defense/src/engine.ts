@@ -219,23 +219,39 @@ function compileRuleSet(
 
 export class PiiDefenseEngine {
   private readonly baseOnlySet: CompiledDomainRuleSet;
-  private readonly domainRuleSets = new Map<string, CompiledDomainRuleSet>();
+  private readonly defaultPolicy: DomainPiiPolicy;
+  private readonly domainPolicies: Readonly<Record<string, DomainPiiPolicy>>;
+  private domainRuleSets = new Map<string, CompiledDomainRuleSet>();
 
   constructor(opts?: {
     registry?: DomainPackRegistry;
     domainPolicies?: Readonly<Record<string, DomainPiiPolicy>>;
     defaultPolicy?: DomainPiiPolicy;
   }) {
-    const defaultPolicy = opts?.defaultPolicy ?? {};
-    this.baseOnlySet = compileRuleSet([], defaultPolicy);
+    this.defaultPolicy = opts?.defaultPolicy ?? {};
+    this.domainPolicies = opts?.domainPolicies ?? {};
+    this.baseOnlySet = compileRuleSet([], this.defaultPolicy);
 
     if (opts?.registry) {
-      for (const pack of opts.registry.list()) {
-        const policy = opts.domainPolicies?.[pack.domainId] ?? defaultPolicy;
-        const extRules = pack.piiExtension?.rules ?? [];
-        this.domainRuleSets.set(pack.domainId, compileRuleSet(extRules, policy));
-      }
+      this.domainRuleSets = this.compileRegistryRuleSets(opts.registry);
     }
+  }
+
+  /** Compiles all domain extension + base rules without mutating active state (pre-commit validation). */
+  compileRegistryRuleSets(registry: DomainPackRegistry): Map<string, CompiledDomainRuleSet> {
+    const compiled = new Map<string, CompiledDomainRuleSet>();
+    for (const pack of registry.list()) {
+      const policy = this.domainPolicies[pack.domainId] ?? this.defaultPolicy;
+      const extRules = pack.piiExtension?.rules ?? [];
+      compiled.set(pack.domainId, compileRuleSet(extRules, policy));
+    }
+    return compiled;
+  }
+
+  /** Atomically swaps compiled PII rule sets after a validated DomainPackRegistry hot-reload. */
+  reloadFromRegistry(registry: DomainPackRegistry): void {
+    const nextSets = this.compileRegistryRuleSets(registry);
+    this.domainRuleSets = nextSets;
   }
 
   getRuleCounts(domainId?: string): { base: number; domain: number; total: number } {

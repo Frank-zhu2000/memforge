@@ -1,14 +1,14 @@
 {
-  "title": "MemForge Platform Observability",
+  "title": "MemForge Platform Observability & ROI",
   "uid": "memforge-prod-overview",
   "schemaVersion": 39,
-  "version": 1,
+  "version": 2,
   "refresh": "15s",
-  "tags": ["memforge", "agent-memory", "rsi"],
+  "tags": ["memforge", "agent-memory", "rsi", "roi"],
   "panels": [
     {
       "id": 1,
-      "title": "Proxy Request Rate by Domain",
+      "title": "Proxy Request Rate by Domain & Status",
       "type": "timeseries",
       "gridPos": { "x": 0, "y": 0, "w": 12, "h": 8 },
       "targets": [
@@ -20,21 +20,53 @@
     },
     {
       "id": 2,
-      "title": "Proxy Average Latency (ms) by Domain",
+      "title": "Proxy Latency Quantiles (P50 / P95 / P99 ms)",
       "type": "timeseries",
       "gridPos": { "x": 12, "y": 0, "w": 12, "h": 8 },
       "targets": [
         {
-          "expr": "sum by (domain) (rate(memforge_proxy_request_duration_ms_sum[5m])) / clamp_min(sum by (domain) (rate(memforge_proxy_request_duration_ms_count[5m])), 1)",
-          "legendFormat": "{{domain}}"
+          "expr": "histogram_quantile(0.50, sum by (domain, le) (rate(memforge_proxy_request_duration_ms_bucket[5m])))",
+          "legendFormat": "{{domain}} P50"
+        },
+        {
+          "expr": "histogram_quantile(0.95, sum by (domain, le) (rate(memforge_proxy_request_duration_ms_bucket[5m])))",
+          "legendFormat": "{{domain}} P95"
+        },
+        {
+          "expr": "histogram_quantile(0.99, sum by (domain, le) (rate(memforge_proxy_request_duration_ms_bucket[5m])))",
+          "legendFormat": "{{domain}} P99"
         }
       ]
     },
     {
       "id": 3,
-      "title": "PII Hard Blocks / Auth Rejects / Rate Limit 429",
+      "title": "Inner Flywheel LoRA Offload Ratio (%) by Domain",
       "type": "timeseries",
       "gridPos": { "x": 0, "y": 8, "w": 12, "h": 7 },
+      "targets": [
+        {
+          "expr": "100 * sum by (domain) (rate(memforge_proxy_route_requests_total{route_mode=~\"lora_canary|lora_full\"}[5m])) / clamp_min(sum by (domain) (rate(memforge_proxy_route_requests_total[5m])), 1e-6)",
+          "legendFormat": "{{domain}} LoRA offload %"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "title": "Token Volume & Cost Attribution (Base vs LoRA)",
+      "type": "timeseries",
+      "gridPos": { "x": 12, "y": 8, "w": 12, "h": 7 },
+      "targets": [
+        {
+          "expr": "sum by (domain, route_mode, direction) (rate(memforge_proxy_tokens_total[5m]))",
+          "legendFormat": "{{domain}} {{route_mode}} ({{direction}} tok/s)"
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "title": "PII Hard Blocks / Auth Rejects / Rate Limit 429",
+      "type": "timeseries",
+      "gridPos": { "x": 0, "y": 15, "w": 12, "h": 7 },
       "targets": [
         { "expr": "sum by (domain) (increase(memforge_proxy_pii_blocks_total[5m]))", "legendFormat": "PII block ({{domain}})" },
         { "expr": "sum by (reason) (increase(memforge_proxy_auth_rejects_total[5m]))", "legendFormat": "Auth reject ({{reason}})" },
@@ -42,10 +74,10 @@
       ]
     },
     {
-      "id": 4,
+      "id": 6,
       "title": "ATIF Ledger Rows (Flushed / Queued / Dropped)",
       "type": "stat",
-      "gridPos": { "x": 12, "y": 8, "w": 12, "h": 7 },
+      "gridPos": { "x": 12, "y": 15, "w": 12, "h": 7 },
       "targets": [
         { "expr": "memforge_ledger_rows_flushed", "legendFormat": "Flushed" },
         { "expr": "memforge_ledger_rows_queued", "legendFormat": "Queued" },
@@ -53,23 +85,25 @@
       ]
     },
     {
-      "id": 5,
+      "id": 7,
       "title": "Async Refine Queue & Completed Jobs",
       "type": "timeseries",
-      "gridPos": { "x": 0, "y": 15, "w": 12, "h": 7 },
+      "gridPos": { "x": 0, "y": 22, "w": 12, "h": 7 },
       "targets": [
         { "expr": "memforge_refine_queue_depth", "legendFormat": "Queue {{state}}" },
         { "expr": "increase(memforge_refine_jobs_total[15m])", "legendFormat": "Completed {{status}}" }
       ]
     },
     {
-      "id": 6,
-      "title": "Active LoRA Routes & Auto Circuit-Breaker Trips",
+      "id": 8,
+      "title": "Active LoRA Routes, Circuit Breaker Trips & Pack Generation",
       "type": "timeseries",
-      "gridPos": { "x": 12, "y": 15, "w": 12, "h": 7 },
+      "gridPos": { "x": 12, "y": 22, "w": 12, "h": 7 },
       "targets": [
         { "expr": "memforge_active_lora_routes", "legendFormat": "Active LoRA routes" },
-        { "expr": "sum by (domain, slot) (increase(memforge_circuit_breaker_trips_total[15m]))", "legendFormat": "CB trip {{domain}}/{{slot}}" }
+        { "expr": "sum by (domain, slot) (increase(memforge_circuit_breaker_trips_total[15m]))", "legendFormat": "CB trip {{domain}}/{{slot}}" },
+        { "expr": "memforge_domain_pack_generation", "legendFormat": "Pack generation" },
+        { "expr": "sum by (status) (increase(memforge_domain_reload_total[15m]))", "legendFormat": "Pack reload ({{status}})" }
       ]
     }
   ]

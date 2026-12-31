@@ -4,7 +4,7 @@ import type { AddressInfo } from "node:net";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { parseDomainId } from "@memforge/contracts";
-import { CasAssetStore } from "@memforge/core";
+import { CasAssetStore, InMemorySharedStateStore } from "@memforge/core";
 import { createDecisionProvider } from "@memforge/decision";
 import { DomainIsolationGuard, DomainPackRegistry } from "@memforge/domain-pack";
 import { AtifLedgerWriter, JsonlAtifSink } from "@memforge/ledger";
@@ -687,5 +687,167 @@ describe("MemForge Proxy E2E (real HTTP upstream + real hs-decide mock + real JS
     expect(resourceSpans[0]?.scopeSpans[0]?.spans[0]?.traceId).toBe("4bf92f3577b34da6a3ce929d0e0e4736");
     expect(resourceSpans[0]?.scopeSpans[0]?.spans[0]?.spanId).toBe("00f067aa0ba902b7");
     await otlpExporter.close();
+  });
+
+  it("coordinates multi-replica shared state, hot-reloads Domain Packs, and exports Histogram quantiles & LoRA ROI metrics", async () => {
+    const sharedState = new InMemorySharedStateStore("mf-ha");
+    const sidecarReloadCalls: string[] = [];
+
+    const mockFetch: typeof fetch = async (url, init) => {
+      const u = String(url);
+      if (u.endsWith("/v1/admin/reload-packs")) {
+        sidecarReloadCalls.push(String((init?.headers as Record<string, string> | undefined)?.["X-MemForge-Admin-Token"] ?? ""));
+        return new Response(
+          JSON.stringify({ status: "reloaded", generation: 2, domains: ["ecommerce", "engineering", "sre"] }),
+          { status: 200 },
+        );
+      }
+      if (u.endsWith("/v1/eval/gate")) {
+        return new Response(
+          JSON.stringify({ eval_run_id: "eval-ha", passed: true, pass_rate: 1.0, security_leak_rate: 0.0, summary: "PASS" }),
+          { status: 200 },
+        );
+      }
+      if (u.endsWith("/v1/feedback/trace")) {
+        return new Response(JSON.stringify({ accepted: true }), { status: 200 });
+      }
+      if (u.endsWith("/v1/systemone")) {
+        return new Response(
+          JSON.stringify({ answers: { memory_change: { choice: "new_rule", confidence: 0.95 } } }),
+          { status: 200 },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          id: "chat-roi",
+          model: "qwen3-8b-ecom-audit",
+          choices: [{ message: { role: "assistant", content: "核验通过" } }],
+          usage: { prompt_tokens: 120, completion_tokens: 35 },
+        }),
+        { status: 200 },
+      );
+    };
+
+    const makeReplica = () => {
+      const registry = DomainPackRegistry.loadFromDirectory({ repoRoot: REPO_ROOT });
+      const piiDefense = new PiiDefenseEngine({ registry });
+      const ledger = AtifLedgerWriter.fromConfig({ kind: "memory" });
+      const guard = new DomainIsolationGuard(registry);
+      const routingTable = new ProxyRoutingTable(guard, { stateStore: sharedState });
+      const refineQueue = new RefineJobQueue({ stateStore: sharedState });
+      const rateLimiter = new DomainRateLimiter(2, { stateStore: sharedState });
+      const adminAuthGuard = new PanelAdminAuthGuard("adm-reload-tok");
+      const decisionProvider = createDecisionProvider(
+        "local-hs-decide",
+        { endpoint: "http://127.0.0.1:8000", model: "hs-decide-1-flash", timeoutMs: 2_000 },
+        { fetcher: mockFetch },
+      );
+      const app = createMemForgeProxyApp({
+        upstreamBaseUrl: "http://127.0.0.1:9999",
+        registry,
+        piiDefense,
+        ledger,
+        routingTable,
+        refineQueue,
+        rateLimiter,
+        stateStore: sharedState,
+        adminAuthGuard,
+        panelAdminToken: "adm-reload-tok",
+        ontologyRsiUrl: "http://127.0.0.1:8790",
+        decisionProvider,
+        fetcher: mockFetch,
+      });
+      return { app, routingTable, refineQueue };
+    };
+
+    const replicaA = makeReplica();
+    const replicaB = makeReplica();
+
+    // 1. Activate LoRA on Replica A -> hydrate onto Replica B -> Replica B routes to LoRA & records ROI tokens!
+    replicaA.routingTable.upsertRoute({
+      domainId: parseDomainId("ecommerce"),
+      slotId: "ecom_doc_audit_v1",
+      loraVersion: "v4.0.0",
+      targetModel: "qwen3-8b-ecom-audit",
+      roleId: "document_auditor",
+      scenarioId: "document_audit",
+      stage: "full",
+    });
+    await replicaA.routingTable.flushSharedWrites();
+    expect(await replicaB.routingTable.hydrateFromSharedStore()).toBe(1);
+
+    // 2. Distributed RPM rate limit (limit=2 across cluster): req1 -> A (200), req2 -> B (200), req3 -> A (429)!
+    const r1 = await replicaA.app.request("/v1/domains/ecommerce/chat/completions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-MemForge-Role": "document_auditor", "X-MemForge-Scenario": "document_audit" },
+      body: JSON.stringify({ model: "gpt-4o", messages: [{ role: "user", content: "审单测试1" }] }),
+    });
+    const r2 = await replicaB.app.request("/v1/domains/ecommerce/chat/completions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-MemForge-Role": "document_auditor", "X-MemForge-Scenario": "document_audit" },
+      body: JSON.stringify({ model: "gpt-4o", messages: [{ role: "user", content: "审单测试2" }] }),
+    });
+    const r3 = await replicaA.app.request("/v1/domains/ecommerce/chat/completions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-MemForge-Role": "document_auditor", "X-MemForge-Scenario": "document_audit" },
+      body: JSON.stringify({ model: "gpt-4o", messages: [{ role: "user", content: "审单测试3" }] }),
+    });
+    expect(r1.status).toBe(200);
+    expect(r2.status).toBe(200);
+    expect(r2.headers.get("x-memforge-route-mode")).toBe("lora_full");
+    expect(r3.status).toBe(429);
+
+    // 3. Async /refine enqueued on Replica A is visible via GET /v1/jobs/:jobId on Replica B!
+    const enq = await replicaA.app.request("/v1/domains/engineering/refine?async=true", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-MemForge-Role": "builder" },
+      body: JSON.stringify({
+        page_id: "ha-shared-job",
+        is_manual_refine: true,
+        hard_verified: true,
+        evidence_summary: "shared refine job",
+        delta_ops: [{ kind: "append_item", sectionId: "rules", item: "多副本任务可见性校验" }],
+      }),
+    });
+    expect(enq.status).toBe(202);
+    const { job_id } = (await enq.json()) as { job_id: string };
+    await replicaA.refineQueue.drain();
+    await replicaA.refineQueue.flushSharedWrites();
+
+    const pollOnB = await replicaB.app.request(`/v1/jobs/${job_id}`);
+    expect(pollOnB.status).toBe(200);
+    const jobOnB = (await pollOnB.json()) as { status: string; result: { outcome: string } };
+    expect(jobOnB.status).toBe("succeeded");
+    expect(jobOnB.result.outcome).toBe("promoted");
+
+    // 4. Admin-protected zero-downtime hot-reload updates generation & syncs ontology-rsi sidecar
+    const unauthReload = await replicaB.app.request("/api/panel/domains/reload", { method: "POST" });
+    expect(unauthReload.status).toBe(401);
+
+    const okReload = await replicaB.app.request("/api/panel/domains/reload", {
+      method: "POST",
+      headers: { "X-MemForge-Admin-Token": "adm-reload-tok" },
+    });
+    expect(okReload.status).toBe(200);
+    const reloadBody = (await okReload.json()) as {
+      status: string;
+      generation: number;
+      ontology_rsi: { ok: boolean; generation: number };
+    };
+    expect(reloadBody.status).toBe("reloaded");
+    expect(reloadBody.generation).toBe(2);
+    expect(reloadBody.ontology_rsi.ok).toBe(true);
+    expect(sidecarReloadCalls).toEqual(["adm-reload-tok"]);
+
+    // 5. Prometheus /metrics exposes native Histogram buckets, LoRA ROI tokens, state backend & pack generation
+    const metricsText = await (await replicaB.app.request("/metrics")).text();
+    expect(metricsText).toContain("# TYPE memforge_proxy_request_duration_ms histogram");
+    expect(metricsText).toContain('memforge_proxy_request_duration_ms_bucket{domain="ecommerce",endpoint="/v1/domains/:domain/chat/completions",le="+Inf"} 1');
+    expect(metricsText).toContain('memforge_proxy_route_requests_total{domain="ecommerce",route_mode="lora_full"} 1');
+    expect(metricsText).toContain('memforge_proxy_tokens_total{domain="ecommerce",route_mode="lora_full",direction="input"} 120');
+    expect(metricsText).toContain('memforge_proxy_tokens_total{domain="ecommerce",route_mode="lora_full",direction="output"} 35');
+    expect(metricsText).toContain('memforge_domain_reload_total{status="succeeded"} 1');
+    expect(metricsText).toContain('memforge_state_backend_info{kind="memory"} 1');
+    expect(metricsText).toContain("memforge_domain_pack_generation 2");
   });
 });

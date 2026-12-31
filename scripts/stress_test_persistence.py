@@ -207,6 +207,7 @@ def main() -> int:
     ont_url = f"http://127.0.0.1:{ont_port}"
     proxy_url = f"http://127.0.0.1:{proxy_port}"
 
+    redis_prefix = f"mf-stress-{int(time.time())}"
     child_env = {k: v for k, v in os.environ.items() if k.upper() not in ("VIRTUAL_ENV",)}
     child_env.update(
         {
@@ -219,6 +220,8 @@ def main() -> int:
             "MEMFORGE_ONTOLOGY_STATE_PATH": str(tmp_dir / "ontology-snapshot.json"),
             "MEMFORGE_FALKORDB_HOST": args.falkordb_host,
             "MEMFORGE_FALKORDB_PORT": str(args.falkordb_port),
+            "MEMFORGE_REDIS_URL": f"redis://{args.falkordb_host}:{args.falkordb_port}",
+            "MEMFORGE_REDIS_KEY_PREFIX": redis_prefix,
             "MEMFORGE_PROXY_PORT": str(proxy_port),
             "MEMFORGE_PROXY_URL": proxy_url,
             "MEMFORGE_UPSTREAM_URL": mock_url,
@@ -230,7 +233,7 @@ def main() -> int:
             "MEMFORGE_DECISION_PROVIDER": "local-hs-decide",
             "MEMFORGE_DECISION_ENDPOINT": mock_url,
             "MEMFORGE_DECISION_MODEL": "hs-decide-1-flash",
-            "MEMFORGE_CAS_STATE_PATH": str(tmp_dir / "cas-state.json"),
+            "MEMFORGE_CAS_STATE_PATH": "",
         }
     )
 
@@ -271,7 +274,11 @@ def main() -> int:
         proxy_h = wait_for_health(f"{proxy_url}/health")
         assert ont_h["backend"] == "falkordb" and ont_h["falkordb_sync_cypher"] is True, f"Bad ontology health: {ont_h}"
         assert proxy_h["ledger"]["kind"] == "clickhouse", f"Bad proxy ledger health: {proxy_h}"
-        print(f"[Boot] ontology-rsi (backend=falkordb, sync_cypher=True) & kernel/proxy (ledger=clickhouse) HEALTHY")
+        assert proxy_h["state_backend"] == "redis", f"Expected Redis shared state backend: {proxy_h}"
+        print(
+            "[Boot] ontology-rsi (backend=falkordb, sync_cypher=True) & "
+            "kernel/proxy (ledger=clickhouse, state_backend=redis) HEALTHY"
+        )
 
         # ═══════════════════════════════════════════════════════════════════════
         # SUITE A: ClickHouse High-Concurrency Write & PII Redaction Stress
@@ -678,6 +685,74 @@ def main() -> int:
                 except subprocess.TimeoutExpired:
                     ont2_proc.kill()
             ont2_log_f.close()
+
+        # C3. Stateless Cold-Start Kernel Replica #2: boot fresh kernel/proxy connected to REAL Redis/FalkorDB
+        # with ZERO local cas-state.json, verify hydrated CAS tracks & L0 memories + live atomic hot-reload + Histogram/ROI metrics!
+        proxy2_port = find_free_port()
+        proxy2_url = f"http://127.0.0.1:{proxy2_port}"
+        proxy2_env = {
+            **child_env,
+            "MEMFORGE_PROXY_PORT": str(proxy2_port),
+            "MEMFORGE_PROXY_URL": proxy2_url,
+            "MEMFORGE_CAS_STATE_PATH": "",
+        }
+        proxy2_log_f = (tmp_dir / "kernel-proxy-replica2.log").open("w", encoding="utf-8")
+        proxy2_proc = subprocess.Popen(
+            ["node", "--import", "tsx/esm", "packages/proxy/src/server.ts"],
+            cwd=str(ROOT / "kernel"),
+            env=proxy2_env,
+            stdout=proxy2_log_f,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        try:
+            ph2 = wait_for_health(f"{proxy2_url}/health")
+            assert ph2["state_backend"] == "redis", f"Replica #2 expected redis state backend: {ph2}"
+            with httpx.Client(timeout=30.0, trust_env=False) as hc:
+                ov2 = hc.get(f"{proxy2_url}/api/panel/overview")
+                assert ov2.status_code == 200
+                ov2_json = ov2.json()
+                cas_ids = {t["assetId"] for t in ov2_json["cas_tracks"]}
+                assert "stress-cas-page-0" in cas_ids, f"Replica #2 missed Redis-hydrated CAS tracks: {cas_ids}"
+                assert int(ov2_json["memory_layers"]["L0"]) >= args.chat_requests, (
+                    f"Replica #2 missed Redis-hydrated L0 memories: {ov2_json['memory_layers']}"
+                )
+
+                # Zero-downtime hot-reload across both Kernel Replica #2 and Ontology-RSI
+                rel = hc.post(f"{proxy2_url}/api/panel/domains/reload")
+                assert rel.status_code == 200, f"Hot-reload failed: {rel.status_code} {rel.text[:200]}"
+                rel_json = rel.json()
+                assert rel_json["generation"] == 2
+                assert rel_json["ontology_rsi"]["ok"] is True and rel_json["ontology_rsi"]["generation"] == 2
+
+                # Check Prometheus Histogram buckets & ROI telemetry on Replica #1
+                m1 = hc.get(f"{proxy_url}/metrics")
+                assert m1.status_code == 200
+                m1_text = m1.text
+                assert "# TYPE memforge_proxy_request_duration_ms histogram" in m1_text
+                assert 'memforge_proxy_request_duration_ms_bucket{' in m1_text
+                assert "memforge_proxy_route_requests_total{" in m1_text
+                assert "memforge_proxy_tokens_total{" in m1_text
+                assert 'memforge_state_backend_info{kind="redis"} 1' in m1_text
+            print(
+                f"[Suite C3 — Stateless Redis Kernel Replica #2 + Dual-Runtime Hot-Reload + Histogram] PASS | "
+                f"hydrated_cas_tracks={len(cas_ids)} hydrated_l0={ov2_json['memory_layers']['L0']} | "
+                f"reload_gen=2 (kernel+ontology)"
+            )
+        finally:
+            if proxy2_proc.poll() is None:
+                proxy2_proc.terminate()
+                try:
+                    proxy2_proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proxy2_proc.kill()
+            proxy2_log_f.close()
+            # Clean up Redis stress keys so DB stays tidy
+            for suffix in ("cas:tracks", "memory:items", "proxy:routes", "refine:jobs"):
+                try:
+                    fdb.connection.execute_command("DEL", f"{redis_prefix}:{suffix}")
+                except Exception:
+                    pass
 
         print("PRODUCTION PERSISTENCE STRESS TEST PASSED 100%!")
         return 0

@@ -1,3 +1,5 @@
+import net from "node:net";
+import type { AddressInfo } from "node:net";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { parseDomainId } from "@memforge/contracts";
@@ -11,10 +13,12 @@ import {
   CasPolicyError,
   createInitialMentalPage,
   HierarchicalMemoryStore,
+  InMemorySharedStateStore,
   LlmMemoryDistiller,
   MentalPageRefresher,
   OuterFlywheelOrchestrator,
   OuterFlywheelTriggerTracker,
+  RedisSharedStateStore,
   SkillRegistry,
 } from "../src/index.js";
 
@@ -462,5 +466,195 @@ describe("@memforge/core — CAS Store, Delta Mental Pages & Outer Flywheel", ()
     expect(bundle.candidateFacts).toEqual([
       { relation: "GOVERNED_BY_RULE", fact: "子公司专票需附盖章授权函" },
     ]);
+  });
+
+  it("persists and hydrates CAS assets & L0-L3 memory across stateless replicas via RedisSharedStateStore RESP2 protocol", async () => {
+    const kv = new Map<string, string>();
+    const hashes = new Map<string, Map<string, string>>();
+    const windows = new Map<string, number[]>();
+
+    const encodeBulk = (val: string | null): string =>
+      val === null ? "$-1\r\n" : `$${Buffer.byteLength(val, "utf8")}\r\n${val}\r\n`;
+
+    const server = net.createServer((socket) => {
+      let buf = Buffer.alloc(0);
+      socket.on("data", (chunk: Buffer) => {
+        buf = Buffer.concat([buf, chunk]);
+        while (buf.length > 0) {
+          const headEnd = buf.indexOf("\r\n", 0, "ascii");
+          if (headEnd === -1) break;
+          const head = buf.subarray(0, headEnd).toString("ascii");
+          if (!head.startsWith("*")) break;
+          const argc = Number(head.slice(1));
+          const args: string[] = [];
+          let pos = headEnd + 2;
+          let complete = true;
+          for (let i = 0; i < argc; i += 1) {
+            const lenEnd = buf.indexOf("\r\n", pos, "ascii");
+            if (lenEnd === -1) {
+              complete = false;
+              break;
+            }
+            const byteLen = Number(buf.subarray(pos + 1, lenEnd).toString("ascii"));
+            const valStart = lenEnd + 2;
+            const valEnd = valStart + byteLen;
+            if (buf.length < valEnd + 2) {
+              complete = false;
+              break;
+            }
+            args.push(buf.subarray(valStart, valEnd).toString("utf8"));
+            pos = valEnd + 2;
+          }
+          if (!complete) break;
+          buf = buf.subarray(pos);
+
+          const cmd = (args[0] ?? "").toUpperCase();
+          if (cmd === "PING") {
+            socket.write("+PONG\r\n");
+          } else if (cmd === "SET") {
+            const [, k, v, ...rest] = args;
+            const hasNx = rest.some((r) => r.toUpperCase() === "NX");
+            if (hasNx && kv.has(k!)) {
+              socket.write("$-1\r\n");
+            } else {
+              kv.set(k!, v!);
+              socket.write("+OK\r\n");
+            }
+          } else if (cmd === "GET") {
+            socket.write(encodeBulk(kv.get(args[1]!) ?? null));
+          } else if (cmd === "DEL") {
+            const deleted = kv.delete(args[1]!) ? 1 : 0;
+            socket.write(`:${deleted}\r\n`);
+          } else if (cmd === "HSET") {
+            const [, hk, f, v] = args;
+            let h = hashes.get(hk!);
+            if (!h) {
+              h = new Map<string, string>();
+              hashes.set(hk!, h);
+            }
+            h.set(f!, v!);
+            socket.write(":1\r\n");
+          } else if (cmd === "HGET") {
+            socket.write(encodeBulk(hashes.get(args[1]!)?.get(args[2]!) ?? null));
+          } else if (cmd === "HGETALL") {
+            const entries = [...(hashes.get(args[1]!)?.entries() ?? [])];
+            let out = `*${entries.length * 2}\r\n`;
+            for (const [k, v] of entries) {
+              out += encodeBulk(k) + encodeBulk(v);
+            }
+            socket.write(out);
+          } else if (cmd === "EVAL") {
+            const script = args[1] ?? "";
+            if (script.includes("ZREMRANGEBYSCORE")) {
+              const key = args[3]!;
+              const cutoff = Number(args[4]);
+              const limit = Number(args[5]);
+              const nowMs = Number(args[6]);
+              const arr = (windows.get(key) ?? []).filter((t) => t > cutoff);
+              if (arr.length >= limit) {
+                windows.set(key, arr);
+                socket.write(`*3\r\n:0\r\n:${arr.length}\r\n${encodeBulk(String(arr[0] ?? nowMs))}`);
+              } else {
+                arr.push(nowMs);
+                windows.set(key, arr);
+                socket.write(`*3\r\n:1\r\n:${arr.length}\r\n${encodeBulk(String(nowMs))}`);
+              }
+            } else {
+              const key = args[3]!;
+              const token = args[4]!;
+              if (kv.get(key) === token) {
+                kv.delete(key);
+                socket.write(":1\r\n");
+              } else {
+                socket.write(":0\r\n");
+              }
+            }
+          } else {
+            socket.write("+OK\r\n");
+          }
+        }
+      });
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+    const port = (server.address() as AddressInfo).port;
+    const redisStore = new RedisSharedStateStore({ url: `redis://127.0.0.1:${port}`, keyPrefix: "mf-test" });
+
+    try {
+      expect(await redisStore.ping()).toBe(true);
+
+      // Distributed lock contention + atomic release
+      const lock1 = await redisStore.acquireLock("page-1", 5_000);
+      expect(lock1).toBeTruthy();
+      expect(await redisStore.acquireLock("page-1", 5_000)).toBeNull();
+      expect(await redisStore.releaseLock("page-1", lock1!)).toBe(true);
+      expect(await redisStore.acquireLock("page-1", 5_000)).toBeTruthy();
+
+      // Distributed sliding window check over RESP2 EVAL
+      const w1 = await redisStore.checkSlidingWindow({ key: "t1", windowMs: 60_000, limit: 2, nowMs: 10_000 });
+      const w2 = await redisStore.checkSlidingWindow({ key: "t1", windowMs: 60_000, limit: 2, nowMs: 10_500 });
+      const w3 = await redisStore.checkSlidingWindow({ key: "t1", windowMs: 60_000, limit: 2, nowMs: 11_000 });
+      expect(w1.allowed).toBe(true);
+      expect(w2.allowed).toBe(true);
+      expect(w3.allowed).toBe(false);
+
+      // Stateless Replica #1 writes CAS + L2 memory (with multi-byte UTF-8 Chinese characters!)
+      const registry = DomainPackRegistry.loadFromDirectory({ repoRoot: REPO_ROOT });
+      const piiDefense = new PiiDefenseEngine({ registry });
+      const cas1 = new CasAssetStore({ stateStore: redisStore });
+      const mem1 = new HierarchicalMemoryStore({ piiDefense, stateStore: redisStore });
+      const ecom = parseDomainId("ecommerce");
+
+      const c1 = cas1.proposeCandidate({
+        domainId: ecom,
+        assetType: "delta_page",
+        assetId: "ha-page-1",
+        content: "多副本共享规则内容：生鲜冷链破损24小时理赔",
+        expectedPrevSha256: "",
+        flywheelSource: "outer_harness",
+        evalRunId: "eval-ha-1",
+        diffSummary: "replica1 write",
+        createdBy: "replica-1",
+      });
+      cas1.resolveCandidate({
+        domainId: ecom,
+        assetType: "delta_page",
+        assetId: "ha-page-1",
+        version: c1.version,
+        evalPassed: true,
+        evalRunId: "eval-ha-1",
+        actor: "replica-1",
+      });
+      mem1.put({
+        domainId: ecom,
+        layer: "L2",
+        slotTag: "L2_audit_pitfalls",
+        title: "跨副本记忆校验",
+        content: "买家手机 13800138000 已脱敏后写入共享状态",
+        visibility: "team",
+      });
+      await Promise.all([cas1.flushSharedWrites(), mem1.flushSharedWrites()]);
+
+      // Cold-start Replica #2 (ZERO local JSON files) hydrates directly from RedisSharedStateStore!
+      const cas2 = new CasAssetStore({ stateStore: redisStore });
+      const mem2 = new HierarchicalMemoryStore({ piiDefense, stateStore: redisStore });
+      expect(await cas2.hydrateFromSharedStore()).toBe(1);
+      expect(await mem2.hydrateFromSharedStore()).toBe(1);
+
+      const activeOnR2 = cas2.getActive({ domainId: ecom, assetType: "delta_page", assetId: "ha-page-1" });
+      expect(activeOnR2?.content).toContain("生鲜冷链破损24小时理赔");
+      const memListR2 = mem2.listByDomain(ecom);
+      expect(memListR2).toHaveLength(1);
+      expect(memListR2[0]?.contentRedacted).toContain("[REDACTED:cn_mobile]");
+
+      // Also verify InMemorySharedStateStore contract parity
+      const memState = new InMemorySharedStateStore("mf-mem");
+      expect(await memState.ping()).toBe(true);
+      await memState.set("k", "v", 1_000);
+      expect(await memState.get("k")).toBe("v");
+    } finally {
+      await redisStore.close();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 });

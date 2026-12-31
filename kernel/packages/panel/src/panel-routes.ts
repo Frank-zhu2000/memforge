@@ -30,6 +30,8 @@ export interface MemoryPanelDeps {
   readonly listLoraRoutes?: () => readonly PanelRouteListing[];
   readonly listAsyncJobs?: () => readonly Record<string, unknown>[];
   readonly listCircuitBreakerTrips?: () => readonly Record<string, unknown>[];
+  readonly onReloadDomains?: () => Promise<Record<string, unknown>>;
+  readonly stateBackendKind?: string;
   readonly posttrainDir?: string;
 }
 
@@ -53,6 +55,9 @@ export function mountMemoryPanelRoutes(app: Hono, deps: MemoryPanelDeps): void {
 
     return c.json({
       domains,
+      pack_generation: deps.registry.generation,
+      pack_reloaded_at: deps.registry.lastReloadedAt,
+      state_backend: deps.stateBackendKind ?? "memory",
       ledger: deps.ledger.stats(),
       cas_tracks: deps.casStore.listTracks(),
       lora_routes: deps.listLoraRoutes ? deps.listLoraRoutes() : [],
@@ -64,6 +69,29 @@ export function mountMemoryPanelRoutes(app: Hono, deps: MemoryPanelDeps): void {
       async_jobs: deps.listAsyncJobs ? deps.listAsyncJobs() : [],
       circuit_breaker_trips: deps.listCircuitBreakerTrips ? deps.listCircuitBreakerTrips() : [],
     });
+  });
+
+  app.post("/api/panel/domains/reload", async (c) => {
+    if (!deps.onReloadDomains) {
+      return c.json(
+        { error: "reload_unavailable", message: "Domain pack hot-reload is not enabled on this instance" },
+        501,
+      );
+    }
+    try {
+      const report = await deps.onReloadDomains();
+      return c.json(report, 200);
+    } catch (err) {
+      return c.json(
+        {
+          error: "domain_pack_reload_failed",
+          message: (err as Error).message,
+          active_generation: deps.registry.generation,
+          active_domains: deps.registry.listDomainIds(),
+        },
+        422,
+      );
+    }
   });
 
   app.post("/api/panel/posttrain/:runId/approve", async (c) => {

@@ -14,7 +14,7 @@ import importlib.util
 import json
 import sys
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -106,8 +106,11 @@ def _parse_golden_dataset(path: Path) -> tuple[str, tuple[GoldenEvalCase, ...]]:
 class OntologyPackRegistry:
     """In-memory registry of dynamically loaded Domain Pack ontologies & eval baselines."""
 
-    def __init__(self, packs: dict[str, LoadedOntologyPack]) -> None:
+    def __init__(self, packs: dict[str, LoadedOntologyPack], *, repo_root: Path | None = None) -> None:
         self._packs = packs
+        self._repo_root = repo_root.resolve() if repo_root is not None else None
+        self.generation: int = 1
+        self.last_reloaded_at: str = datetime.now(timezone.utc).isoformat()
 
     @classmethod
     def load_from_repo(cls, repo_root: Path) -> OntologyPackRegistry:
@@ -175,7 +178,31 @@ class OntologyPackRegistry:
 
         if not loaded:
             raise RuntimeError(f"No valid domain-packs/pack-* loaded from {packs_dir}")
-        return cls(loaded)
+        return cls(loaded, repo_root=root)
+
+    def reload_from_repo(self, repo_root: Path | None = None) -> dict[str, Any]:
+        """Atomically validates and swaps all Domain Packs & Golden Datasets (fail-closed)."""
+        target_root = (repo_root or self._repo_root)
+        if target_root is None:
+            raise ValueError("OntologyPackRegistry has no repo_root configured for reload")
+        candidate = OntologyPackRegistry.load_from_repo(target_root)
+
+        prev_ids = set(self._packs.keys())
+        next_ids = set(candidate._packs.keys())
+        self._packs = candidate._packs
+        self._repo_root = target_root.resolve()
+        self.generation += 1
+        self.last_reloaded_at = datetime.now(timezone.utc).isoformat()
+
+        return {
+            "status": "reloaded",
+            "generation": self.generation,
+            "reloaded_at": self.last_reloaded_at,
+            "domains": sorted(self._packs.keys()),
+            "added": sorted(next_ids - prev_ids),
+            "removed": sorted(prev_ids - next_ids),
+            "golden_counts": {k: len(v.golden_cases) for k, v in sorted(self._packs.items())},
+        }
 
     def has(self, domain_id: str) -> bool:
         return domain_id in self._packs

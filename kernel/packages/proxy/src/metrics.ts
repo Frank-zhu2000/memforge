@@ -25,8 +25,19 @@ export function buildTraceparent(incoming: string | undefined, traceId: string):
   return `00-${traceHex}-${spanHex}-01`;
 }
 
+const LATENCY_BUCKETS_MS = [5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000] as const;
+
+interface LatencyHistogramState {
+  readonly domain: string;
+  readonly endpoint: string;
+  readonly bucketCounts: number[];
+  sum: number;
+  count: number;
+}
+
 export class ProxyMetricsRegistry {
   private readonly counters = new Map<string, number>();
+  private readonly latencyHistograms = new Map<string, LatencyHistogramState>();
 
   private bump(metric: string, labels: Record<string, string>, delta = 1): void {
     const key = `${metric}${formatLabels(labels)}`;
@@ -34,9 +45,51 @@ export class ProxyMetricsRegistry {
   }
 
   recordHttpRequest(domain: string, endpoint: string, status: number, durationMs: number): void {
+    const clamped = Math.max(0, durationMs);
     this.bump("memforge_proxy_requests_total", { domain, endpoint, status: String(status) }, 1);
-    this.bump("memforge_proxy_request_duration_ms_sum", { domain, endpoint }, Math.max(0, durationMs));
-    this.bump("memforge_proxy_request_duration_ms_count", { domain, endpoint }, 1);
+
+    const hKey = `${domain}::${endpoint}`;
+    let hist = this.latencyHistograms.get(hKey);
+    if (!hist) {
+      hist = {
+        domain,
+        endpoint,
+        bucketCounts: new Array<number>(LATENCY_BUCKETS_MS.length).fill(0),
+        sum: 0,
+        count: 0,
+      };
+      this.latencyHistograms.set(hKey, hist);
+    }
+    for (let i = 0; i < LATENCY_BUCKETS_MS.length; i += 1) {
+      if (clamped <= LATENCY_BUCKETS_MS[i]!) {
+        hist.bucketCounts[i]! += 1;
+      }
+    }
+    hist.sum += clamped;
+    hist.count += 1;
+  }
+
+  /** Tracks per-domain base vs LoRA traffic split and token consumption for inner-flywheel ROI visibility. */
+  recordLlmUsage(domain: string, routeMode: string, inputTokens: number, outputTokens: number): void {
+    this.bump("memforge_proxy_route_requests_total", { domain, route_mode: routeMode }, 1);
+    if (inputTokens > 0) {
+      this.bump(
+        "memforge_proxy_tokens_total",
+        { domain, route_mode: routeMode, direction: "input" },
+        Math.round(inputTokens),
+      );
+    }
+    if (outputTokens > 0) {
+      this.bump(
+        "memforge_proxy_tokens_total",
+        { domain, route_mode: routeMode, direction: "output" },
+        Math.round(outputTokens),
+      );
+    }
+  }
+
+  recordDomainReload(status: "succeeded" | "failed"): void {
+    this.bump("memforge_domain_reload_total", { status }, 1);
   }
 
   recordPiiBlock(domain: string): void {
@@ -63,6 +116,8 @@ export class ProxyMetricsRegistry {
     readonly ledger: LedgerSinkStats;
     readonly activeLoraRoutes: number;
     readonly refineQueue: { queued: number; running: number; succeeded: number; failed: number };
+    readonly stateBackendKind?: string;
+    readonly packGeneration?: number;
   }): string {
     const lines: string[] = [
       "# HELP memforge_ledger_rows_flushed Total rows flushed to ATIF ledger sink",
@@ -85,7 +140,34 @@ export class ProxyMetricsRegistry {
       "# TYPE memforge_refine_jobs_total counter",
       `memforge_refine_jobs_total{status="succeeded"} ${gauges.refineQueue.succeeded}`,
       `memforge_refine_jobs_total{status="failed"} ${gauges.refineQueue.failed}`,
+      "# HELP memforge_state_backend_info Active shared state backend for kernel multi-replica coordination",
+      "# TYPE memforge_state_backend_info gauge",
+      `memforge_state_backend_info{kind="${escapeLabel(gauges.stateBackendKind ?? "memory")}"} 1`,
+      "# HELP memforge_domain_pack_generation Monotonic generation counter of hot-reloaded Domain Packs",
+      "# TYPE memforge_domain_pack_generation gauge",
+      `memforge_domain_pack_generation ${gauges.packGeneration ?? 1}`,
     ];
+
+    if (this.latencyHistograms.size > 0) {
+      lines.push(
+        "# HELP memforge_proxy_request_duration_ms Proxy HTTP request duration histogram in milliseconds",
+        "# TYPE memforge_proxy_request_duration_ms histogram",
+      );
+      const sortedHists = [...this.latencyHistograms.entries()].sort((a, b) => a[0].localeCompare(b[0]));
+      for (const [, h] of sortedHists) {
+        const baseLabels = { domain: h.domain, endpoint: h.endpoint };
+        for (let i = 0; i < LATENCY_BUCKETS_MS.length; i += 1) {
+          lines.push(
+            `memforge_proxy_request_duration_ms_bucket${formatLabels({ ...baseLabels, le: String(LATENCY_BUCKETS_MS[i]) })} ${h.bucketCounts[i]}`,
+          );
+        }
+        lines.push(
+          `memforge_proxy_request_duration_ms_bucket${formatLabels({ ...baseLabels, le: "+Inf" })} ${h.count}`,
+        );
+        lines.push(`memforge_proxy_request_duration_ms_sum${formatLabels(baseLabels)} ${h.sum}`);
+        lines.push(`memforge_proxy_request_duration_ms_count${formatLabels(baseLabels)} ${h.count}`);
+      }
+    }
 
     for (const [series, value] of [...this.counters.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
       lines.push(`${series} ${value}`);

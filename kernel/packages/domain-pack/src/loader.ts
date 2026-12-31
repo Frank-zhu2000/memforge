@@ -261,10 +261,29 @@ export function loadDomainPackFromDir(opts: {
   };
 }
 
-export class DomainPackRegistry {
-  private readonly packs = new Map<DomainId, LoadedDomainPack>();
+export interface DomainPackLoadOptions {
+  readonly repoRoot: string;
+  readonly packsDir?: string;
+  readonly strictCrossDomainTargets?: boolean;
+}
 
-  constructor(packs: Iterable<LoadedDomainPack>) {
+export interface DomainPackReloadResult {
+  readonly generation: number;
+  readonly reloadedAt: string;
+  readonly domains: readonly DomainId[];
+  readonly added: readonly DomainId[];
+  readonly removed: readonly DomainId[];
+  readonly manifestShas: Readonly<Record<string, Sha256Hex>>;
+}
+
+export class DomainPackRegistry {
+  private packs = new Map<DomainId, LoadedDomainPack>();
+  private sourceOpts: DomainPackLoadOptions | undefined;
+  private _generation = 1;
+  private _lastReloadedAt = new Date().toISOString();
+
+  constructor(packs: Iterable<LoadedDomainPack>, sourceOpts?: DomainPackLoadOptions) {
+    this.sourceOpts = sourceOpts;
     for (const pack of packs) {
       if (this.packs.has(pack.domainId)) {
         throw new Error(`Duplicate domain_id registered: '${pack.domainId}'`);
@@ -273,11 +292,15 @@ export class DomainPackRegistry {
     }
   }
 
-  static loadFromDirectory(opts: {
-    repoRoot: string;
-    packsDir?: string;
-    strictCrossDomainTargets?: boolean;
-  }): DomainPackRegistry {
+  get generation(): number {
+    return this._generation;
+  }
+
+  get lastReloadedAt(): string {
+    return this._lastReloadedAt;
+  }
+
+  static loadFromDirectory(opts: DomainPackLoadOptions): DomainPackRegistry {
     const packsRoot = opts.packsDir
       ? path.resolve(opts.packsDir)
       : path.resolve(opts.repoRoot, "domain-packs");
@@ -304,7 +327,7 @@ export class DomainPackRegistry {
       );
     }
 
-    const registry = new DomainPackRegistry(loaded);
+    const registry = new DomainPackRegistry(loaded, opts);
 
     if (opts.strictCrossDomainTargets ?? true) {
       for (const pack of registry.list()) {
@@ -319,6 +342,50 @@ export class DomainPackRegistry {
     }
 
     return registry;
+  }
+
+  /**
+   * Zero-downtime atomic hot-reload.
+   * Validates ALL packs (and optional `preCommitValidate`, e.g. PII regex compilation)
+   * on a fresh candidate registry BEFORE swapping live state. Any error leaves the
+   * currently active registry 100% untouched (fail-closed).
+   */
+  reloadFromDirectory(opts?: {
+    readonly loadOptions?: DomainPackLoadOptions;
+    readonly preCommitValidate?: (candidate: DomainPackRegistry) => void;
+  }): DomainPackReloadResult {
+    const resolvedOpts = opts?.loadOptions ?? this.sourceOpts;
+    if (!resolvedOpts) {
+      throw new Error("DomainPackRegistry was not loaded from a directory; provide loadOptions to reload");
+    }
+
+    const candidate = DomainPackRegistry.loadFromDirectory(resolvedOpts);
+    opts?.preCommitValidate?.(candidate);
+
+    const prevIds = new Set(this.packs.keys());
+    const nextIds = new Set(candidate.packs.keys());
+    const added = [...nextIds].filter((id) => !prevIds.has(id)).sort();
+    const removed = [...prevIds].filter((id) => !nextIds.has(id)).sort();
+
+    // Atomic in-place map swap (all downstream consumers hold a reference to this registry)
+    this.packs = candidate.packs;
+    this.sourceOpts = resolvedOpts;
+    this._generation += 1;
+    this._lastReloadedAt = new Date().toISOString();
+
+    const manifestShas: Record<string, Sha256Hex> = {};
+    for (const p of this.packs.values()) {
+      manifestShas[p.domainId] = p.manifestSha256;
+    }
+
+    return {
+      generation: this._generation,
+      reloadedAt: this._lastReloadedAt,
+      domains: this.listDomainIds(),
+      added,
+      removed,
+      manifestShas,
+    };
   }
 
   has(domainId: string): boolean {

@@ -19,6 +19,7 @@ import {
   type MentalPageDocument,
   type MentalPageSection,
   type RefreshMode,
+  type SharedStateStore,
 } from "@memforge/core";
 import {
   DeclarativeBusinessAdapterRouter,
@@ -70,6 +71,8 @@ export interface MemForgeProxyConfig {
   readonly routingTable?: ProxyRoutingTable;
   readonly authGuard?: TenantAuthGuard;
   readonly adminAuthGuard?: PanelAdminAuthGuard;
+  readonly panelAdminToken?: string;
+  readonly stateStore?: SharedStateStore;
   readonly rateLimiter?: DomainRateLimiter;
   readonly metrics?: ProxyMetricsRegistry;
   readonly otlpExporter?: OtlpSpanExporter;
@@ -141,47 +144,58 @@ export function createMemForgeProxyApp(config: MemForgeProxyConfig): Hono {
   const logger = config.logger ?? noopLogger;
   const fetcher = config.fetcher ?? globalThis.fetch.bind(globalThis);
   const guard = new DomainIsolationGuard(config.registry);
-  const routingTable = config.routingTable ?? new ProxyRoutingTable(guard);
-  const casStore = config.casStore ?? new CasAssetStore({ ledger: config.ledger });
+  const stateStore = config.stateStore;
+  const routingTable =
+    config.routingTable ??
+    new ProxyRoutingTable(guard, stateStore ? { stateStore } : undefined);
+  const casStore =
+    config.casStore ??
+    new CasAssetStore({ ledger: config.ledger, ...(stateStore ? { stateStore } : {}) });
   const memoryStore =
     config.memoryStore ??
-    new HierarchicalMemoryStore({ piiDefense: config.piiDefense, isolationGuard: guard });
+    new HierarchicalMemoryStore({
+      piiDefense: config.piiDefense,
+      isolationGuard: guard,
+      ...(stateStore ? { stateStore } : {}),
+    });
   const skillRegistry =
     config.skillRegistry ??
     new SkillRegistry({ casStore, piiDefense: config.piiDefense });
 
-  // Declaratively seed starter skills from each loaded Domain Pack's `loadouts/*.yaml`
-  for (const pack of config.registry.list()) {
-    for (const tpl of pack.roleTemplates.values()) {
-      for (const sk of tpl.starter_skills) {
-        const existing = casStore.getActive({
-          domainId: pack.domainId,
-          assetType: "skill",
-          assetId: sk.skill_id,
-        });
-        if (existing) continue;
-        try {
-          skillRegistry.publishSkill({
-            spec: {
-              skillId: sk.skill_id,
-              domainId: pack.domainId,
-              name: sk.name,
-              triggerBoundary: sk.trigger_boundary,
-              instructionsMarkdown: sk.instructions_markdown,
-              allowedRoles: [tpl.role_id],
-            },
-            expectedPrevSha256: "",
-            evalRunId: "pack-seed",
-            evalPassed: true,
-            actor: "pack-loader",
-            diffSummary: `seed starter skill from ${pack.domainId}/loadouts/${tpl.role_id}.yaml`,
+  const seedStarterSkills = (): void => {
+    for (const pack of config.registry.list()) {
+      for (const tpl of pack.roleTemplates.values()) {
+        for (const sk of tpl.starter_skills) {
+          const existing = casStore.getActive({
+            domainId: pack.domainId,
+            assetType: "skill",
+            assetId: sk.skill_id,
           });
-        } catch {
-          // Skip if already seeded concurrently
+          if (existing) continue;
+          try {
+            skillRegistry.publishSkill({
+              spec: {
+                skillId: sk.skill_id,
+                domainId: pack.domainId,
+                name: sk.name,
+                triggerBoundary: sk.trigger_boundary,
+                instructionsMarkdown: sk.instructions_markdown,
+                allowedRoles: [tpl.role_id],
+              },
+              expectedPrevSha256: "",
+              evalRunId: "pack-seed",
+              evalPassed: true,
+              actor: "pack-loader",
+              diffSummary: `seed starter skill from ${pack.domainId}/loadouts/${tpl.role_id}.yaml`,
+            });
+          } catch {
+            // Skip if already seeded concurrently
+          }
         }
       }
     }
-  }
+  };
+  seedStarterSkills();
   const defaultBizRouter = new DeclarativeBusinessAdapterRouter({
     registry: config.registry,
     fetcher,
@@ -218,10 +232,12 @@ export function createMemForgeProxyApp(config: MemForgeProxyConfig): Hono {
   const upstreamBase = config.upstreamBaseUrl.replace(/\/+$/, "");
   const authGuard = config.authGuard ?? TenantAuthGuard.fromEnv({});
   const adminAuthGuard = config.adminAuthGuard ?? PanelAdminAuthGuard.fromEnv({});
-  const rateLimiter = config.rateLimiter ?? new DomainRateLimiter(0);
+  const rateLimiter =
+    config.rateLimiter ?? new DomainRateLimiter(0, stateStore ? { stateStore } : undefined);
   const metrics = config.metrics ?? new ProxyMetricsRegistry();
   const otlpExporter = config.otlpExporter ?? new OtlpSpanExporter();
-  const refineQueue = config.refineQueue ?? new RefineJobQueue();
+  const refineQueue =
+    config.refineQueue ?? new RefineJobQueue(stateStore ? { stateStore } : undefined);
 
   const circuitBreaker =
     config.circuitBreaker ??
@@ -301,7 +317,7 @@ export function createMemForgeProxyApp(config: MemForgeProxyConfig): Hono {
       return c.json({ error: auth.error, message: auth.message }, auth.status);
     }
 
-    const rate = rateLimiter.check({
+    const rate = await rateLimiter.checkDistributed({
       domainId: reqDomain || "global",
       tenantId: auth.principal.tenantId,
       overrideRpm: auth.principal.rpmLimit,
@@ -415,10 +431,61 @@ export function createMemForgeProxyApp(config: MemForgeProxyConfig): Hono {
     casStore,
     memoryStore,
     skillRegistry,
+    stateBackendKind: stateStore?.kind ?? "memory",
     listLoraRoutes: () => routingTable.listRoutes(),
     listAsyncJobs: () => refineQueue.listJobs() as unknown as readonly Record<string, unknown>[],
     listCircuitBreakerTrips: () =>
       circuitBreaker.listTrips() as unknown as readonly Record<string, unknown>[],
+    onReloadDomains: async () => {
+      try {
+        const reloaded = config.registry.reloadFromDirectory({
+          preCommitValidate: (candidate) => {
+            config.piiDefense.compileRegistryRuleSets(candidate);
+          },
+        });
+        config.piiDefense.reloadFromRegistry(config.registry);
+        seedStarterSkills();
+
+        let ontologyReload: Record<string, unknown> | null = null;
+        if (config.ontologyRsiUrl) {
+          const headers: Record<string, string> = {};
+          const token = config.panelAdminToken?.trim() || process.env.MEMFORGE_PANEL_ADMIN_TOKEN?.trim() || "";
+          if (token) headers["X-MemForge-Admin-Token"] = token;
+          try {
+            const resp = await fetcher(
+              `${config.ontologyRsiUrl.replace(/\/+$/, "")}/v1/admin/reload-packs`,
+              { method: "POST", headers, signal: AbortSignal.timeout(10_000) },
+            );
+            const body = (await resp.json().catch(() => ({}))) as Record<string, unknown>;
+            ontologyReload = { ok: resp.ok, status: resp.status, ...body };
+          } catch (err) {
+            ontologyReload = { ok: false, error: (err as Error).message };
+          }
+        }
+
+        metrics.recordDomainReload("succeeded");
+        logger.info("proxy.domain_packs_reloaded", {
+          generation: reloaded.generation,
+          domains: reloaded.domains,
+          added: reloaded.added,
+          removed: reloaded.removed,
+        });
+        return {
+          status: "reloaded",
+          generation: reloaded.generation,
+          reloaded_at: reloaded.reloadedAt,
+          domains: reloaded.domains,
+          added: reloaded.added,
+          removed: reloaded.removed,
+          manifest_shas: reloaded.manifestShas,
+          ontology_rsi: ontologyReload,
+        };
+      } catch (err) {
+        metrics.recordDomainReload("failed");
+        logger.warn("proxy.domain_packs_reload_failed", { error: (err as Error).message });
+        throw err;
+      }
+    },
     ...(config.posttrainDir ? { posttrainDir: config.posttrainDir } : {}),
   });
 
@@ -436,6 +503,9 @@ export function createMemForgeProxyApp(config: MemForgeProxyConfig): Hono {
     return c.json({
       status: "ok",
       domains: config.registry.listDomainIds(),
+      pack_generation: config.registry.generation,
+      pack_reloaded_at: config.registry.lastReloadedAt,
+      state_backend: stateStore?.kind ?? "memory",
       ledger: config.ledger.stats(),
       auth_enabled: authGuard.enabled,
       panel_admin_auth_enabled: adminAuthGuard.enabled,
@@ -460,6 +530,8 @@ export function createMemForgeProxyApp(config: MemForgeProxyConfig): Hono {
       ledger: config.ledger.stats(),
       activeLoraRoutes,
       refineQueue: refineQueue.stats(),
+      stateBackendKind: stateStore?.kind ?? "memory",
+      packGeneration: config.registry.generation,
     });
     return c.text(text, 200, { "Content-Type": "text/plain; version=0.0.4; charset=utf-8" });
   });
@@ -469,8 +541,8 @@ export function createMemForgeProxyApp(config: MemForgeProxyConfig): Hono {
     return c.json({ jobs: refineQueue.listJobs(domain), stats: refineQueue.stats() });
   });
 
-  app.get("/v1/jobs/:jobId", (c) => {
-    const job = refineQueue.getJob(c.req.param("jobId"));
+  app.get("/v1/jobs/:jobId", async (c) => {
+    const job = await refineQueue.getJobShared(c.req.param("jobId"));
     if (!job) {
       return c.json({ error: "job_not_found", message: `Job '${c.req.param("jobId")}' not found` }, 404);
     }
@@ -668,6 +740,12 @@ export function createMemForgeProxyApp(config: MemForgeProxyConfig): Hono {
 
     // 3. Lossless ATIF Ledger recording (JSON + SSE stream aware, 100% redacted)
     const parsedFields = parseUpstreamResponse(protocol, respContentType, respText, route.model);
+    metrics.recordLlmUsage(
+      ctx.domainId,
+      route.routeMode,
+      parsedFields.inputTokens,
+      parsedFields.outputTokens,
+    );
     const outputScreen = config.piiDefense.screenText(parsedFields.assistantText, {
       domainId: ctx.domainId,
     });

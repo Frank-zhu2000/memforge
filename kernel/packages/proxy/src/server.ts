@@ -1,7 +1,13 @@
 import path from "node:path";
 import { serve } from "@hono/node-server";
 import { createJsonLogger } from "@memforge/contracts";
-import { CasAssetStore, HierarchicalMemoryStore, LlmMemoryDistiller, SkillRegistry } from "@memforge/core";
+import {
+  CasAssetStore,
+  createSharedStateStoreFromEnv,
+  HierarchicalMemoryStore,
+  LlmMemoryDistiller,
+  SkillRegistry,
+} from "@memforge/core";
 import { createDecisionProvider, type DecisionProvider } from "@memforge/decision";
 import { DomainIsolationGuard, DomainPackRegistry } from "@memforge/domain-pack";
 import {
@@ -15,6 +21,8 @@ import { PiiDefenseEngine } from "@memforge/pii-defense";
 import { createMemForgeProxyApp } from "./app.js";
 import { loadEnvFileSafe } from "./env-loader.js";
 import { OtlpSpanExporter } from "./metrics.js";
+import { RefineJobQueue } from "./refine-queue.js";
+import { ProxyRoutingTable } from "./routing.js";
 import { DomainRateLimiter, PanelAdminAuthGuard, TenantAuthGuard } from "./security.js";
 
 async function main(): Promise<void> {
@@ -52,13 +60,38 @@ async function main(): Promise<void> {
     await ledger.ensureSchemaFromFile(path.join(repoRoot, "shared", "contracts", "atif_ledger.sql"));
   }
 
+  const stateStore = createSharedStateStoreFromEnv(process.env);
+  if (stateStore.kind === "redis") {
+    const ok = await stateStore.ping();
+    if (!ok) {
+      throw new Error("MEMFORGE_REDIS_URL is configured but Redis PING failed");
+    }
+  }
+
+  const explicitCasPath = process.env.MEMFORGE_CAS_STATE_PATH?.trim() || "";
   const casStatePath =
-    process.env.MEMFORGE_CAS_STATE_PATH?.trim() || path.join(repoRoot, "data", "cas-state.json");
+    stateStore.kind === "redis"
+      ? explicitCasPath || undefined
+      : explicitCasPath || path.join(repoRoot, "data", "cas-state.json");
   const casStore = new CasAssetStore({
     ledger,
-    stateFilePath: casStatePath,
+    ...(casStatePath ? { stateFilePath: casStatePath } : {}),
+    stateStore,
   });
-  const memoryStore = new HierarchicalMemoryStore({ piiDefense, isolationGuard: guard });
+  const memoryStore = new HierarchicalMemoryStore({ piiDefense, isolationGuard: guard, stateStore });
+  const routingTable = new ProxyRoutingTable(guard, { stateStore });
+  const refineQueue = new RefineJobQueue({ stateStore });
+
+  let hydratedSummary = { casTracks: 0, memoryItems: 0, loraRoutes: 0, refineJobs: 0 };
+  if (stateStore.kind === "redis") {
+    const [casTracks, memoryItems, loraRoutes, refineJobs] = await Promise.all([
+      casStore.hydrateFromSharedStore(),
+      memoryStore.hydrateFromSharedStore(),
+      routingTable.hydrateFromSharedStore(),
+      refineQueue.hydrateFromSharedStore(),
+    ]);
+    hydratedSummary = { casTracks, memoryItems, loraRoutes, refineJobs };
+  }
   const skillRegistry = new SkillRegistry({ casStore, piiDefense });
 
   const toolGateway = new KnowledgeToolGateway({
@@ -124,8 +157,9 @@ async function main(): Promise<void> {
 
   const authGuard = TenantAuthGuard.fromEnv(process.env);
   const adminAuthGuard = PanelAdminAuthGuard.fromEnv(process.env);
-  const rateLimiter = DomainRateLimiter.fromEnv(process.env);
+  const rateLimiter = DomainRateLimiter.fromEnv(process.env, { stateStore });
   const otlpExporter = OtlpSpanExporter.fromEnv(process.env);
+  const panelAdminToken = process.env.MEMFORGE_PANEL_ADMIN_TOKEN?.trim() || "";
   const vllmUrl = process.env.MEMFORGE_VLLM_URL?.trim() || "";
   const vllmApiKey = process.env.MEMFORGE_VLLM_API_KEY?.trim() || "";
 
@@ -138,11 +172,15 @@ async function main(): Promise<void> {
     casStore,
     memoryStore,
     skillRegistry,
+    routingTable,
+    refineQueue,
+    stateStore,
     toolGateway,
     ontologyRsiUrl,
     posttrainDir,
     authGuard,
     adminAuthGuard,
+    ...(panelAdminToken ? { panelAdminToken } : {}),
     rateLimiter,
     otlpExporter,
     ...(vllmUrl ? { vllmUrl } : {}),
@@ -159,13 +197,23 @@ async function main(): Promise<void> {
       ontologyRsiUrl,
       domains: registry.listDomainIds(),
       ledgerKind: ledger.sink.kind,
+      stateBackend: stateStore.kind,
+      hydrated: hydratedSummary,
     });
   });
 
   const shutdown = async (): Promise<void> => {
     server.close();
+    await refineQueue.drain();
+    await Promise.all([
+      casStore.flushSharedWrites(),
+      memoryStore.flushSharedWrites(),
+      routingTable.flushSharedWrites(),
+      refineQueue.flushSharedWrites(),
+    ]);
     await otlpExporter.close();
     await ledger.close();
+    await stateStore.close();
     process.exit(0);
   };
   process.on("SIGINT", () => void shutdown());

@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { DomainId } from "@memforge/contracts";
+import type { SharedStateStore } from "@memforge/core";
 
 export type AsyncJobKind = "refine" | "consolidate";
 export type AsyncJobStatus = "queued" | "running" | "succeeded" | "failed";
@@ -21,6 +22,8 @@ export interface AsyncFlywheelJob {
 export interface RefineJobQueueOptions {
   readonly maxHistory?: number;
   readonly maxRetries?: number;
+  readonly stateStore?: SharedStateStore;
+  readonly distributedLockTtlMs?: number;
   readonly onStatusChange?: (job: AsyncFlywheelJob) => void;
 }
 
@@ -38,12 +41,85 @@ export class RefineJobQueue {
   private readonly keyLocks = new Map<string, Promise<void>>();
   private readonly maxHistory: number;
   private readonly maxRetries: number;
+  private readonly stateStore: SharedStateStore | undefined;
+  private readonly distributedLockTtlMs: number;
+  private readonly pendingSharedWrites = new Set<Promise<void>>();
   private readonly onStatusChange: ((job: AsyncFlywheelJob) => void) | undefined;
 
   constructor(opts: RefineJobQueueOptions = {}) {
     this.maxHistory = Math.max(20, opts.maxHistory ?? 200);
     this.maxRetries = Math.max(0, opts.maxRetries ?? 1);
+    this.stateStore = opts.stateStore;
+    this.distributedLockTtlMs = Math.max(2_000, opts.distributedLockTtlMs ?? 60_000);
     this.onStatusChange = opts.onStatusChange;
+  }
+
+  private persistJob(job: AsyncFlywheelJob): void {
+    if (!this.stateStore) return;
+    const p = this.stateStore
+      .hset("refine:jobs", job.job_id, JSON.stringify(job))
+      .catch(() => undefined)
+      .finally(() => {
+        this.pendingSharedWrites.delete(p);
+      });
+    this.pendingSharedWrites.add(p);
+  }
+
+  async hydrateFromSharedStore(): Promise<number> {
+    if (!this.stateStore) return 0;
+    const raw = await this.stateStore.hgetall("refine:jobs");
+    const loaded: AsyncFlywheelJob[] = [];
+    for (const jsonStr of Object.values(raw)) {
+      try {
+        const job = JSON.parse(jsonStr) as AsyncFlywheelJob;
+        if (job && typeof job.job_id === "string") loaded.push(job);
+      } catch {
+        // Ignore malformed entries
+      }
+    }
+    loaded.sort((a, b) => Date.parse(a.created_at) - Date.parse(b.created_at));
+    for (const job of loaded.slice(-this.maxHistory)) {
+      if (!this.jobs.has(job.job_id)) {
+        this.orderedIds.push(job.job_id);
+      }
+      this.jobs.set(job.job_id, job);
+    }
+    return loaded.length;
+  }
+
+  async getJobShared(jobId: string): Promise<AsyncFlywheelJob | undefined> {
+    if (this.stateStore) {
+      try {
+        const raw = await this.stateStore.hget("refine:jobs", jobId);
+        if (raw) {
+          const parsed = JSON.parse(raw) as AsyncFlywheelJob;
+          this.jobs.set(jobId, parsed);
+          return parsed;
+        }
+      } catch {
+        // Fall through to local map
+      }
+    }
+    return this.jobs.get(jobId);
+  }
+
+  async flushSharedWrites(): Promise<void> {
+    await Promise.allSettled([...this.pendingSharedWrites]);
+  }
+
+  private async acquirePageDistributedLock(lockKey: string): Promise<string | null> {
+    if (!this.stateStore || this.stateStore.kind !== "redis") return null;
+    const deadline = Date.now() + Math.min(10_000, this.distributedLockTtlMs);
+    while (Date.now() < deadline) {
+      try {
+        const token = await this.stateStore.acquireLock(`refine:${lockKey}`, this.distributedLockTtlMs);
+        if (token) return token;
+      } catch {
+        return null;
+      }
+      await new Promise((r) => setTimeout(r, 80));
+    }
+    return null;
   }
 
   enqueue(
@@ -74,6 +150,7 @@ export class RefineJobQueue {
       const oldest = this.orderedIds.shift();
       if (oldest) this.jobs.delete(oldest);
     }
+    this.persistJob(job);
     this.onStatusChange?.(job);
 
     const lockKey = `${meta.domainId}::${meta.pageId}`;
@@ -81,29 +158,39 @@ export class RefineJobQueue {
     const next = prev
       .catch(() => undefined)
       .then(async () => {
-        job.status = "running";
-        job.started_at = new Date().toISOString();
-        this.onStatusChange?.(job);
+        const distToken = await this.acquirePageDistributedLock(lockKey);
+        try {
+          job.status = "running";
+          job.started_at = new Date().toISOString();
+          this.persistJob(job);
+          this.onStatusChange?.(job);
 
-        let lastErr = "";
-        for (let attempt = 1; attempt <= this.maxRetries + 1; attempt += 1) {
-          job.attempts = attempt;
-          try {
-            const output = await runner();
-            job.result = output;
-            job.status = "succeeded";
-            job.finished_at = new Date().toISOString();
-            this.onStatusChange?.(job);
-            return;
-          } catch (err) {
-            lastErr = (err as Error).message || String(err);
+          let lastErr = "";
+          for (let attempt = 1; attempt <= this.maxRetries + 1; attempt += 1) {
+            job.attempts = attempt;
+            try {
+              const output = await runner();
+              job.result = output;
+              job.status = "succeeded";
+              job.finished_at = new Date().toISOString();
+              this.persistJob(job);
+              this.onStatusChange?.(job);
+              return;
+            } catch (err) {
+              lastErr = (err as Error).message || String(err);
+            }
+          }
+
+          job.error = lastErr;
+          job.status = "failed";
+          job.finished_at = new Date().toISOString();
+          this.persistJob(job);
+          this.onStatusChange?.(job);
+        } finally {
+          if (distToken && this.stateStore) {
+            await this.stateStore.releaseLock(`refine:${lockKey}`, distToken).catch(() => undefined);
           }
         }
-
-        job.error = lastErr;
-        job.status = "failed";
-        job.finished_at = new Date().toISOString();
-        this.onStatusChange?.(job);
       })
       .finally(() => {
         if (this.keyLocks.get(lockKey) === next) {
